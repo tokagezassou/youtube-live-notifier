@@ -21,7 +21,7 @@ Cloud Scheduler ──(認証付きで定期呼び出し)──▶ Cloud Run
 | Google Cloud プロジェクト | `youtube-live-notifier-test`（ID: `youtube-live-notifier-test`） |
 | GitHub | `tokagezassou/youtube-live-notifier`|
 | 実行環境 | Cloud Run（サービス名: `youtube-live-notifier` / リージョン: `asia-northeast1`） |
-| 呼び出し | Cloud Scheduler（2ジョブ。下記「実行スケジュール」参照）。Cloud Run は認証必須で、Scheduler のサービスアカウントのみ起動可能 |
+| 呼び出し | Cloud Scheduler（3ジョブ。下記「実行スケジュール」参照）。Cloud Run は認証必須で、Scheduler のサービスアカウントのみ起動可能 |
 | データベース | Firestore（`youtube-live-notifier-db`） |
 | 言語 | Go（バージョンは `go.mod` を参照） |
 | コンテナ | `Dockerfile`（ビルド: golang-alpine / 実行: scratch、一般ユーザー（UID 10001）で実行） |
@@ -38,10 +38,11 @@ YouTube Data API の利用枠（1日 10,000 ユニット）に収めるため、
 |---|---|---|---|
 | `youtube-live-notifier-trigger` | 1分ごと | `/check` → `CheckAndNotify` | RSS で新着を検出し、videos.list で枠の状態を確認して枠立て通知。あわせて監視中の枠の配信開始を確認して開始通知 |
 | `youtube-live-notifier-manual` | 30分ごと | `/check_by_search` → `SearchAndNotify` | search.list で配信予定を検索し、RSS で拾えなかった枠を補う |
+| `youtube-live-notifier-refresh` | 1時間ごと | `/refresh` → `RefreshAndNotify` | 監視中の枠を videos.list で問い合わせ直し、配信予定時刻の更新、開始通知、監視の終了を行う |
 
 ### 間隔を分けている理由
 - **RSS** は API の利用枠を消費しないため、1分ごとに取得できる。
-- **videos.list** は1回1ユニットと軽い。新着候補があるときと、配信予定時刻の前後（開始130分前〜250分後）の監視中だけ呼ばれる。
+- **videos.list** は1回1ユニットと軽い。新着候補があるとき、配信予定時刻の前後（開始30分前〜250分後）の監視中、1時間ごとの定期確認で呼ばれる。定期確認は監視中の枠を50件までまとめて1回で問い合わせるので、1日24ユニット。
 - **search.list** は1回100ユニットと重いため、30分ごと（1日48回 = 4,800ユニット）に抑えている。
 
 間隔を変えるときは、合計が1日 10,000 ユニットを超えないか計算すること。

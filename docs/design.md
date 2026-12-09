@@ -17,10 +17,10 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 | `main.go` | 設定の読み込み、各クライアントの生成と組み立て、HTTP のルーティング、サーバーの起動 | godotenv |
 | `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か） | 標準ライブラリのみ |
 | `handler` | HTTP リクエストを受けて usecase を呼び、結果を HTTP レスポンスにする | net/http |
-| `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定）と通知文の組み立て | なし |
+| `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定、配信予定時刻を更新する判定）と通知文の組み立て | なし |
 | `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http（RSS）、google.golang.org/api/youtube/v3（Data API） |
 | `discord` | Discord Webhook への送信 | net/http |
-| `repository` | Firestore への保存と取得 | cloud.google.com/go/firestore |
+| `repository` | Firestore への保存・取得・更新 | cloud.google.com/go/firestore |
 | `model` | package 間で受け渡すデータ型（`LiveInfo`）と配信状態の定数 | なし |
 
 ### 依存ルール
@@ -34,7 +34,7 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 
 ## 処理の流れ
 
-Cloud Scheduler から呼ばれる 2 つのエンドポイントがある。呼び出し間隔とその理由は [README.md の「実行スケジュール」](../README.md#実行スケジュール) を参照。
+Cloud Scheduler から呼ばれる 3 つのエンドポイントがある。呼び出し間隔とその理由は [README.md の「実行スケジュール」](../README.md#実行スケジュール) を参照。
 
 ### `/check` → `CheckAndNotify`
 
@@ -54,19 +54,36 @@ Cloud Scheduler から呼ばれる 2 つのエンドポイントがある。呼�
 
 1. Firestore から `ShouldNotify = true` の枠を取得する。
 2. 配信予定時刻から 250 分を過ぎた枠は `ShouldNotify = false` にして監視をやめる。予定時刻がない枠は、保存した時刻（`CreatedAt`）から数える。
-3. 配信予定時刻の 130 分前から 250 分後までの枠だけを videos.list で問い合わせる。予定時刻がない枠は毎回問い合わせる。
-4. 問い合わせた結果に応じて次のようにする。
-   - `live`：`ShouldNotify = false` を保存してから開始通知を送る。
+3. 配信予定時刻の 30 分前から 250 分後までの枠だけを videos.list で問い合わせる。予定時刻がない枠は毎回問い合わせる。
+4. 問い合わせた結果に応じて次のようにする（`applyStatus`。定期確認と共通）。
+   - `live`：`ShouldNotify = false` を保存してから開始通知を送る。ほかの処理が先に `false` にしていたときは送らない（[通知の重複を防ぐ仕組み](#通知の重複を防ぐ仕組み) を参照）。
    - `none`（ライブ配信ではなくなった）：`ShouldNotify = false` にして監視をやめる。
    - API の結果に含まれなかった（削除・非公開など）：何もしない。次回また問い合わせる。
+
+監視時間帯の開始前側を 30 分前と短くしているのは、[定期確認](#refresh--refreshandnotify) で配信予定時刻を最新に保ち、予定よりかなり早く始まった配信も定期確認で拾えるため。開始チェックは毎分なので、少し早めに始まる程度ならそのまま拾える。開始後側（250 分後）は、開始したら問い合わせが止まるので、開始が大きく遅れても拾えるよう長くしている。
 
 ### `/check_by_search` → `SearchAndNotify`
 
 search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検索し、新着チェックと同じ `processNewStreams` に渡す。RSS で拾えなかった枠を補うためのもの。
 
+### `/refresh` → `RefreshAndNotify`
+
+枠の定期確認。監視中の枠の情報を最新に保つ。
+
+1. Firestore から `ShouldNotify = true` の枠をすべて取得する（監視時間帯は見ない）。
+2. まとめて videos.list で問い合わせる。
+3. 問い合わせた結果に応じて次のようにする。
+   - `upcoming` で、配信予定時刻が保存している値と違う：Firestore の `ScheduledStartTime` を更新する。問い合わせた結果に予定時刻がないときは更新しない。
+   - `live`・`none`：開始チェックと同じ処理（`applyStatus`）を行う。予定よりかなり早く配信が始まり、開始チェックの監視時間帯の前だった場合も、ここで開始通知を送る。
+   - API の結果に含まれなかった：何もしない。
+
 ### 通知の重複を防ぐ仕組み
 
 枠立て通知・開始通知とも、Firestore への保存に成功してから通知を送る。保存に失敗したときは通知を送らない。通知の送信に失敗しても再送はしない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。
+
+開始通知では、`ShouldNotify` を `false` にする処理（`repository` の `StopNotify`）を Firestore のトランザクションにしている。「まだ `true` なら `false` にする」を 1 回の操作で行い、`false` にできたときだけ開始通知を送る。定期確認と毎分の開始チェックが同時に動き、同じ枠を `live` と判定することがあるため。トランザクションでないと、両方が `false` を保存して、開始通知が 2 回送られる。
+
+定期確認で予定時刻を更新するとき（`UpdateScheduledStartTime`）は、`ScheduledStartTime` だけを書き換える。ドキュメント全体を保存し直すと、同時に `false` にされた `ShouldNotify` を `true` に戻してしまうおそれがあるため。
 
 ## Firestore のデータ
 
@@ -79,8 +96,8 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 | `ID` | 動画 ID |
 | `Title` | 動画のタイトル |
 | `URL` | 動画の URL |
-| `ScheduledStartTime` | 配信予定時刻（ない場合はゼロ値） |
-| `ShouldNotify` | `true` の間は開始チェックの監視対象 |
+| `ScheduledStartTime` | 配信予定時刻（ない場合はゼロ値）。定期確認（`/refresh`）で最新の値に更新する |
+| `ShouldNotify` | `true` の間は開始チェックと定期確認の監視対象 |
 | `CreatedAt` | 保存した時刻 |
 
 - `streams` にドキュメントがある動画は「検出済み」として、新着候補から外れる。

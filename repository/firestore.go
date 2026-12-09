@@ -52,6 +52,56 @@ func (db *FirestoreDB) Save(doc StreamDocument) error {
 	return err
 }
 
+// StopNotify は、枠の ShouldNotify を false にして監視をやめる。
+// ShouldNotify がまだ true のときだけ false にし、false にできたら true を返す。
+// すでに false だった（ほかの処理が先に監視をやめていた）ときは、何もせず false を返す。
+// 確認と書き込みをトランザクションで 1 回の操作にして、同じ枠に開始通知が 2 回送られないようにする。
+// 理由は docs/design.md の「通知の重複を防ぐ仕組み」を参照。
+func (db *FirestoreDB) StopNotify(id string) (bool, error) {
+	ctx := context.Background()
+	ref := db.client.Collection("streams").Doc(id)
+
+	var stopped bool
+	err := db.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		// 競合したときは関数ごとやり直されるので、毎回初期化する。
+		stopped = false
+
+		snap, err := tx.Get(ref)
+		if err != nil {
+			return err
+		}
+		var s StreamDocument
+		if err := snap.DataTo(&s); err != nil {
+			return err
+		}
+		if !s.ShouldNotify {
+			return nil
+		}
+
+		if err := tx.Update(ref, []firestore.Update{{Path: "ShouldNotify", Value: false}}); err != nil {
+			return err
+		}
+		stopped = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("Firestore監視終了 (ID: %s): %w", id, err)
+	}
+	return stopped, nil
+}
+
+// UpdateScheduledStartTime は、枠の配信予定時刻だけを書き換える。
+// ほかのフィールドは書き換えないので、同時に StopNotify が動いても ShouldNotify を上書きしない。
+func (db *FirestoreDB) UpdateScheduledStartTime(id string, t time.Time) error {
+	ctx := context.Background()
+	_, err := db.client.Collection("streams").Doc(id).
+		Update(ctx, []firestore.Update{{Path: "ScheduledStartTime", Value: t}})
+	if err != nil {
+		return fmt.Errorf("Firestore予定時刻更新 (ID: %s): %w", id, err)
+	}
+	return nil
+}
+
 func (db *FirestoreDB) GetExistingIDs(ids []string) (map[string]bool, error) {
 	result := make(map[string]bool)
 	if len(ids) == 0 {

@@ -53,6 +53,7 @@ func main() {
 
 	http.HandleFunc("/check", h.Check)
 	http.HandleFunc("/check_by_search", h.CheckBySearch)
+	http.HandleFunc("/refresh", h.Refresh)
 
 	port := os.Getenv("PORT")
 	if port == "" {
