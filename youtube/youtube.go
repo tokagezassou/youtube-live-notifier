@@ -1,7 +1,7 @@
 package youtube
 
 import (
-	"encoding/json"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -11,21 +11,50 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/api/option"
+	ytapi "google.golang.org/api/youtube/v3"
+
 	"github.com/tokagezassou/youtube-live-notifier/model"
 )
 
+// requestTimeout は、RSS と YouTube Data API を 1 回呼ぶときの待ち時間の上限。
+const requestTimeout = 10 * time.Second
+
 type Client struct {
 	channelID string
-	apiKey    string
-	http      *http.Client
+	// apiKey は、エラーメッセージからキーを伏せるために持っている（wrapErr を参照）。
+	apiKey string
+	// http は RSS の取得に使う。
+	http *http.Client
+	// api は YouTube Data API の公式クライアント。
+	api *ytapi.Service
 }
 
-func NewClient(channelID, apiKey string) *Client {
-	return &Client{
+func NewClient(ctx context.Context, channelID, apiKey string) (*Client, error) {
+	return newClient(ctx, channelID, apiKey)
+}
+
+// newClient は、テストで YouTube Data API の接続先を差し替えられるよう、追加のオプションを受け取る。
+func newClient(ctx context.Context, channelID, apiKey string, opts ...option.ClientOption) (*Client, error) {
+	c := &Client{
 		channelID: strings.TrimSpace(channelID),
 		apiKey:    strings.TrimSpace(apiKey),
-		http:      &http.Client{Timeout: 10 * time.Second},
+		http:      &http.Client{Timeout: requestTimeout},
 	}
+
+	opts = append([]option.ClientOption{
+		option.WithAPIKey(c.apiKey),
+		// OpenTelemetry の計測を外す。計測はキー入りのリクエスト URL を記録するため。
+		// このアプリはトレースを使っていない。
+		option.WithTelemetryDisabled(),
+	}, opts...)
+
+	api, err := ytapi.NewService(ctx, opts...)
+	if err != nil {
+		return nil, c.wrapErr("YouTube Data API のクライアントを作成できませんでした", err)
+	}
+	c.api = api
+	return c, nil
 }
 
 type feed struct {
@@ -42,7 +71,7 @@ func (c *Client) FetchLatestLives() ([]model.LiveInfo, error) {
 
 	resp, err := c.http.Get(rssURL)
 	if err != nil {
-		return nil, wrapHTTPErr("YouTube RSSの取得に失敗しました", err)
+		return nil, c.wrapErr("YouTube RSSの取得に失敗しました", err)
 	}
 	defer resp.Body.Close()
 
@@ -65,138 +94,106 @@ func (c *Client) FetchLatestLives() ([]model.LiveInfo, error) {
 		lives = append(lives, model.LiveInfo{
 			ID:    e.VideoID,
 			Title: e.Title,
-			URL:   "https://www.youtube.com/watch?v=" + e.VideoID,
+			URL:   watchURL(e.VideoID),
 		})
 	}
 	return lives, nil
 }
 
-type videoAPIResponse struct {
-	Items []struct {
-		ID      string `json:"id"`
-		Snippet struct {
-			LiveBroadcastContent string `json:"liveBroadcastContent"`
-		} `json:"snippet"`
-		LiveStreamingDetails struct {
-			ScheduledStartTime string `json:"scheduledStartTime"`
-		} `json:"liveStreamingDetails"`
-	} `json:"items"`
-}
-
+// FetchStreamDetails は、videos.list で動画の配信状態と配信予定時刻を取得する。
+// 結果は動画 ID をキーにした map で、API が返さなかった動画は含まれない。
 func (c *Client) FetchStreamDetails(videoIDs []string) (map[string]model.LiveInfo, error) {
 	if len(videoIDs) == 0 {
 		return map[string]model.LiveInfo{}, nil
 	}
 
-	q := url.Values{}
-	q.Set("part", "snippet,liveStreamingDetails")
-	q.Set("id", strings.Join(videoIDs, ","))
-	q.Set("key", c.apiKey)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
 
-	apiURL := "https://www.googleapis.com/youtube/v3/videos?" + q.Encode()
-
-	resp, err := c.http.Get(apiURL)
+	resp, err := c.api.Videos.List([]string{"snippet", "liveStreamingDetails"}).
+		Id(videoIDs...).
+		Context(ctx).
+		Do()
 	if err != nil {
-		return nil, wrapHTTPErr("YouTube APIの送信に失敗しました", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("YouTube APIエラー: %s (%s)", resp.Status, string(body))
+		return nil, c.wrapErr("YouTube API（videos.list）の呼び出しに失敗しました", err)
 	}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
+	result := make(map[string]model.LiveInfo, len(resp.Items))
+	for _, item := range resp.Items {
+		details := model.LiveInfo{ID: item.Id}
 
-	var apiResp videoAPIResponse
-	if err := json.Unmarshal(body, &apiResp); err != nil {
-		return nil, fmt.Errorf("JSONの解析に失敗しました: %w", err)
-	}
-
-	result := make(map[string]model.LiveInfo)
-	for _, item := range apiResp.Items {
-		details := model.LiveInfo{
-			ID:     item.ID,
-			Status: item.Snippet.LiveBroadcastContent,
+		if item.Snippet != nil {
+			details.Status = item.Snippet.LiveBroadcastContent
 		}
 
-		if item.LiveStreamingDetails.ScheduledStartTime != "" {
+		if item.LiveStreamingDetails != nil && item.LiveStreamingDetails.ScheduledStartTime != "" {
 			t, err := time.Parse(time.RFC3339, item.LiveStreamingDetails.ScheduledStartTime)
 			if err == nil {
 				details.ScheduledStartTime = t
 			}
 		}
 
-		result[item.ID] = details
+		result[item.Id] = details
 	}
 
 	return result, nil
 }
 
-type searchAPIResponse struct {
-	Items []struct {
-		ID struct {
-			VideoID string `json:"videoId"`
-		} `json:"id"`
-		Snippet struct {
-			Title string `json:"title"`
-		} `json:"snippet"`
-	} `json:"items"`
-}
-
+// SearchUpcomingLives は、search.list でチャンネルの配信予定の枠を検索する。
 func (c *Client) SearchUpcomingLives() ([]model.LiveInfo, error) {
-	q := url.Values{}
-	q.Set("part", "snippet")
-	q.Set("channelId", c.channelID)
-	q.Set("eventType", "upcoming")
-	q.Set("type", "video")
-	q.Set("maxResults", "10")
-	q.Set("key", c.apiKey)
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
 
-	apiURL := "https://www.googleapis.com/youtube/v3/search?" + q.Encode()
-
-	resp, err := c.http.Get(apiURL)
+	resp, err := c.api.Search.List([]string{"snippet"}).
+		ChannelId(c.channelID).
+		EventType("upcoming").
+		Type("video").
+		MaxResults(10).
+		Context(ctx).
+		Do()
 	if err != nil {
-		return nil, wrapHTTPErr("YouTube Search APIの送信に失敗しました", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("YouTube Search APIエラー: %s (%s)", resp.Status, string(body))
+		return nil, c.wrapErr("YouTube API（search.list）の呼び出しに失敗しました", err)
 	}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	var apiResp searchAPIResponse
-	if err := json.Unmarshal(body, &apiResp); err != nil {
-		return nil, fmt.Errorf("JSONの解析に失敗しました: %w", err)
-	}
-
-	lives := make([]model.LiveInfo, 0, len(apiResp.Items))
-	for _, item := range apiResp.Items {
-		if item.ID.VideoID == "" {
+	lives := make([]model.LiveInfo, 0, len(resp.Items))
+	for _, item := range resp.Items {
+		if item.Id == nil || item.Id.VideoId == "" {
 			continue
 		}
+
+		var title string
+		if item.Snippet != nil {
+			title = item.Snippet.Title
+		}
+
 		lives = append(lives, model.LiveInfo{
-			ID:    item.ID.VideoID,
-			Title: item.Snippet.Title,
-			URL:   "https://www.youtube.com/watch?v=" + item.ID.VideoID,
+			ID:    item.Id.VideoId,
+			Title: title,
+			URL:   watchURL(item.Id.VideoId),
 		})
 	}
 	return lives, nil
 }
 
-func wrapHTTPErr(msg string, err error) error {
+func watchURL(videoID string) string {
+	return "https://www.youtube.com/watch?v=" + videoID
+}
+
+// wrapErr は、エラーに説明を付けて返す。あわせて、エラーメッセージに API キーが入らないようにする。
+//
+// 公式クライアントは送信時にリクエスト URL のクエリへキーを付けるので、通信エラー（タイムアウト・接続失敗など）の
+// *url.Error はキー入りの URL を含む。そのため URL を外し、中のエラーだけを残す。
+// ほかの経路でキーが入っていた場合に備えて、最後にキーの文字列そのものも伏せる。
+// 理由の詳細は docs/design.md の「YouTube API キーの扱い」を参照。
+func (c *Client) wrapErr(msg string, err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		return fmt.Errorf("%s: %v", msg, urlErr.Err)
+		err = urlErr.Err
+	}
+
+	if c.apiKey != "" && strings.Contains(err.Error(), c.apiKey) {
+		// %w で包むと errors.Unwrap でキー入りのエラーを取り出せてしまうので、文字列だけにする。
+		return fmt.Errorf("%s: %s", msg, strings.ReplaceAll(err.Error(), c.apiKey, "***"))
 	}
 	return fmt.Errorf("%s: %w", msg, err)
 }

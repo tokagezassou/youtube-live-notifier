@@ -5,8 +5,8 @@
 ## 技術スタック
 
 - 言語は Go を使用する（バージョンは `go.mod` を参照）。
-- HTTP サーバーと、外部 API（YouTube RSS・YouTube Data API・Discord Webhook）の呼び出しは、標準ライブラリの `net/http` で行う。YouTube Data API の公式クライアント（`google.golang.org/api/youtube/v3`）や Discord 用のライブラリは使わない。
-- Firestore の操作は `cloud.google.com/go/firestore` を積極的に使い、自前実装は最小限にする。
+- YouTube Data API（videos.list / search.list）は公式クライアント `google.golang.org/api/youtube/v3` を、Firestore の操作は `cloud.google.com/go/firestore` を積極的に使い、自前実装は最小限にする。
+- HTTP サーバー、YouTube RSS の取得、Discord Webhook への送信は、標準ライブラリの `net/http` で行う。RSS には公式クライアントがなく、Webhook は POST を 1 回送るだけなので、Discord 用のライブラリは使わない。
 - Cloud Run 上でコンテナとして動かす。実行イメージが `scratch` であることによる注意点は [docs/design.md](docs/design.md) の「ビルドと実行環境」を参照。
 
 ## ドキュメント
@@ -24,14 +24,15 @@
 - 責務ごとに package を分け、1 つの package に処理を詰め込まない。
 - ディレクトリ・package 構成と依存の向きは [docs/design.md](docs/design.md) の「package 構成と依存の向き」に従う。特に次の点を守る。
   - Firestore（`cloud.google.com/go/firestore`）に依存するのは `repository` だけにする。
-  - YouTube・Discord との HTTP 通信は `youtube`・`discord` に閉じ込め、`usecase` から直接呼ばない。
-  - `usecase` は `net/http` や `cloud.google.com/go/firestore` を直接 import しない。
+  - YouTube Data API の公式クライアント（`google.golang.org/api/youtube/v3`）に依存するのは `youtube` だけにする。
+  - YouTube・Discord との通信は `youtube`・`discord` に閉じ込め、`usecase` から直接呼ばない。
+  - `usecase` は `net/http`・`cloud.google.com/go/firestore`・`google.golang.org/api/youtube/v3` を直接 import しない。
   - 環境変数を読むのは `main.go` と `config` だけにする。
 - 構成を新しく決めるとき、または変える必要があると判断したときは、実装する前にユーザーに相談する。
 
 ## テスト
 
-- 保守したい動作（例：`usecase` の新着・配信開始の判定と監視時間帯、通知文の日時の書き方、`config` の環境変数の検証）を実装・変更するときは、テストコードも書く。
+- 保守したい動作（例：`usecase` の新着・配信開始の判定と監視時間帯、通知文の日時の書き方、`config` の環境変数の検証、`youtube` のエラーに API キーが入らないこと）を実装・変更するときは、テストコードも書く。
 - 今の `usecase` は具象型に直接依存していてテストしにくい。テストのために interface を挟むなど構成を変える場合は、先にユーザーに相談する（[docs/overview.md](docs/overview.md) の「未決事項」を参照）。
 - 実装を変更したら、次を実行し、すべて通ることを確認する。
   - `go vet ./...`
@@ -72,5 +73,6 @@
 - 秘密鍵・API キー・`.env`・DB ファイル・credentialファイルなどの秘密情報は、読まない・コミットしない・ログに出さない。
   - このリポジトリでは、ルートにある `.env` と JSON ファイル（Firestore 用のサービスアカウント鍵）が該当する。`.env.sample` は値の入っていないひな形なので読んでよい。
   - YouTube API キーと Discord Webhook URL（URL そのものが認証情報）も秘密情報として扱う。
-- YouTube API キーはリクエスト URL のクエリに入るため、`net/http` のエラーをそのままログに出さない（[youtube/youtube.go](youtube/youtube.go) の `wrapHTTPErr` を参照）。Discord Webhook URL をログやエラーに出すときは、[discord/discord.go](discord/discord.go) の `maskWebhookURL` のように伏せる。
+- YouTube API キーは、公式クライアントを使っていても、通信エラーのときにエラーメッセージ（リクエスト URL）に入る。`youtube` パッケージから YouTube Data API のエラーを返すときは、必ず [youtube/youtube.go](youtube/youtube.go) の `wrapErr` を通す。理由は [docs/design.md](docs/design.md) の「YouTube API キーの扱い」を参照。
+- Discord Webhook URL をログやエラーに出すときは、[discord/discord.go](discord/discord.go) の `maskWebhookURL` のように伏せる。
 - コード中に秘密情報をハードコードしない。

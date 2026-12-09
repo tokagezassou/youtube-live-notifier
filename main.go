@@ -27,10 +27,14 @@ func main() {
 		log.Fatalf("設定の読み込みに失敗しました: %v", err)
 	}
 
-	youtubeClient := youtube.NewClient(cfg.YouTubeChannelID, cfg.YouTubeAPIKey)
+	ctx := context.Background()
+
+	youtubeClient, err := youtube.NewClient(ctx, cfg.YouTubeChannelID, cfg.YouTubeAPIKey)
+	if err != nil {
+		log.Fatalf("YouTubeクライアント初期化エラー: %v", err)
+	}
 	discordClient := discord.NewWebhookClient(cfg.DiscordWebhookURL)
 	// memoryDB := repository.NewMemoryDB()
-	ctx := context.Background()
 	credPath := os.Getenv("FIRESTORE_CREDENTIALS_PATH")
 	projectID := os.Getenv("GCP_PROJECT_ID")
 

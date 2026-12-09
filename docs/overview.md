@@ -8,11 +8,11 @@ YouTube チャンネルの配信枠を監視し、枠立てと配信開始を Di
 |---|---|
 | [README.md](../README.md) | 目的、インフラ構成、実行スケジュールと API 利用枠、環境変数、デプロイ手順、保守 |
 | [docs/overview.md](overview.md) | このファイル。ドキュメント一覧と未決事項 |
-| [docs/design.md](design.md) | package 構成と依存ルール、処理の流れ（通知の判定）、Firestore のデータ、通知、ビルドと実行環境 |
+| [docs/design.md](design.md) | package 構成と依存ルール、処理の流れ（通知の判定）、Firestore のデータ、通知、YouTube API キーの扱い、ビルドと実行環境 |
 | [CLAUDE.md](../CLAUDE.md) | Claude Code 向けの作業ルール |
 
 ## 未決事項
 
 - **`repository/inmemory.go` の扱い**：今は使われていない（`main.go` と `usecase` での参照はコメントアウトされている）。メソッドも `FirestoreDB` とそろっておらず、そのままでは差し替えられない。削除するか、テスト用に作り直すかは決まっていない。
-- **テストの導入**：テストはまだない。`usecase` は `youtube`・`discord`・`repository` の具象型に直接依存しているため、判定ロジックを単体テストするには interface を挟むなど構成の変更が必要になる。
+- **テストの導入**：テストがあるのは `youtube` パッケージだけ。`usecase` は `youtube`・`discord`・`repository` の具象型に直接依存しているため、判定ロジックを単体テストするには interface を挟むなど構成の変更が必要になる。
 - **配信ではない動画の videos.list 呼び出し**：新着チェックでは、配信ではない動画（通常の動画など）を Firestore に保存しない。そのため RSS にそうした動画があると、毎分の新着チェックのたびに videos.list の候補になる（1 回 1 ユニットなので、毎分呼ばれても 1 日 1,440 ユニット）。意図した動作かどうか確認したい。`processNewStreams` の `isStream` は、手前で配信以外を除外しているため常に `true` になっており、以前は配信以外も保存していた可能性がある。

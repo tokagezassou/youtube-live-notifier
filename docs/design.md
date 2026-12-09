@@ -1,6 +1,6 @@
 # 設計
 
-package の構成、通知を判定する処理の流れ、Firestore のデータ、ビルドと実行環境について書く。インフラ構成・実行スケジュール・API 利用枠の計算は [README.md](../README.md) を参照。
+package の構成、通知を判定する処理の流れ、Firestore のデータ、通知、YouTube API キーの扱い、ビルドと実行環境について書く。インフラ構成・実行スケジュール・API 利用枠の計算は [README.md](../README.md) を参照。
 
 ## package 構成と依存の向き
 
@@ -18,7 +18,7 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 | `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か） | 標準ライブラリのみ |
 | `handler` | HTTP リクエストを受けて usecase を呼び、結果を HTTP レスポンスにする | net/http |
 | `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定）と通知文の組み立て | なし |
-| `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http |
+| `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http（RSS）、google.golang.org/api/youtube/v3（Data API） |
 | `discord` | Discord Webhook への送信 | net/http |
 | `repository` | Firestore への保存と取得 | cloud.google.com/go/firestore |
 | `model` | package 間で受け渡すデータ型（`LiveInfo`）と配信状態の定数 | なし |
@@ -26,8 +26,9 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 ### 依存ルール
 
 - Firestore（cloud.google.com/go/firestore）に依存するのは `repository` だけにする。DB を差し替えても影響を `repository` の中に収めるため。
-- YouTube・Discord との HTTP 通信は `youtube`・`discord` に閉じ込める。`usecase` から直接 HTTP を呼ばない。
-- `usecase` は net/http や cloud.google.com/go/firestore を直接 import しない。HTTP の受け付けは `handler`、DB の操作は `repository` に置く。
+- YouTube Data API の公式クライアント（google.golang.org/api/youtube/v3）に依存するのは `youtube` だけにする。
+- YouTube・Discord との通信は `youtube`・`discord` に閉じ込める。`usecase` から直接 HTTP を呼ばない。
+- `usecase` は net/http・cloud.google.com/go/firestore・google.golang.org/api/youtube/v3 を直接 import しない。HTTP の受け付けは `handler`、DB の操作は `repository`、外部 API の呼び出しは `youtube`・`discord` に置く。
 - `model` はリポジトリ内のほかの package に依存しない。
 - 環境変数を読むのは `main.go` と `config` だけにする。
 
@@ -93,6 +94,18 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 - 通知の先頭で `DISCORD_ROLE_ID` のロールをメンションする。
 - 枠立て通知の配信予定時刻は日本時間で書く。日付は当日なら「今日」、それ以外は「M/D(曜)」。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
 - 通知の文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。
+
+## YouTube API キーの扱い
+
+YouTube Data API は API キーで認証する。エラーはそのままログに出るので、キーがログに残らないよう、`youtube` パッケージで次のようにしている。
+
+- **通信エラーからキー入りの URL を外す**：公式クライアントは送信時に、リクエスト URL のクエリへ `key=<API キー>` を付ける。このときリクエストを浅くコピーしているため、元のリクエストの URL にもキーが入る。net/http は通信エラー（タイムアウト・接続失敗など）のとき、この URL を含む `*url.Error` を返す。そのため `wrapErr` で `*url.Error` から URL を外し、中のエラーだけを残している。
+- **念のためキーの文字列も伏せる**：ほかの経路でエラーメッセージにキーが入った場合に備えて、`wrapErr` は最後にキーの文字列を `***` に置き換える。
+- **API がエラーを返したとき**（利用枠切れ、キーが無効など）：このエラー（`googleapi.Error`）には URL が入らない。`wrapErr` はこれを `%w` で包むので、呼び出し側で `errors.As` を使ってステータスコードや理由を取り出せる。
+- **OpenTelemetry の計測を外す**：公式クライアントは既定で OpenTelemetry の計測を組み込んでいて、その計測はキーを付けた後のリクエストを扱う。トレースを有効にするとキー入りの URL が記録されるおそれがあるので、`option.WithTelemetryDisabled()` で外している。このアプリはトレースを使っていない。
+- **ライブラリのデバッグログ**：環境変数 `GOOGLE_SDK_GO_LOGGING_LEVEL` を設定したときだけ出る。記録する URL はキーを付ける前のものなので、キーは入らない。
+
+ここに書いたライブラリの動作は google.golang.org/api v0.317.0 で確かめたもの。ライブラリの更新で動作が変わっても気づけるよう、エラーにキーが入らないことを [youtube/youtube_test.go](../youtube/youtube_test.go) の `TestAPIErrorsDoNotContainKey` で確かめている。
 
 ## ビルドと実行環境
 
