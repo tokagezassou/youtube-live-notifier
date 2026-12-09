@@ -5,7 +5,6 @@ go 1.27.4
 require (
 	cloud.google.com/go/firestore v1.29.2
 	github.com/joho/godotenv v1.5.1
-	golang.org/x/crypto/x509roots/fallback v0.0.0-20261020153306-9f2b28d4331a
 	google.golang.org/api v0.317.0
 )
 

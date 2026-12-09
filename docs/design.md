@@ -110,6 +110,8 @@ YouTube Data API は API キーで認証する。エラーはそのままログ�
 ## ビルドと実行環境
 
 - Cloud Run 上で、[Dockerfile](../Dockerfile) でビルドしたコンテナとして動く。
-- 実行イメージは `scratch`（中身が空のイメージ）なので、OS の CA 証明書もタイムゾーン情報もない。そのため次の 2 つをバイナリに埋め込んでいる。手元では OS のものが使われるため、外しても手元では問題が出ず、本番でだけおかしくなる。
-  - CA 証明書：[main.go](../main.go) の `golang.org/x/crypto/x509roots/fallback` の import。外すと HTTPS 通信が失敗する。
-  - タイムゾーン情報：Dockerfile の `go build -tags timetzdata`。外すと `TZ=Asia/Tokyo` が効かず、ローカル時刻（ログの時刻など）が UTC になる。通知文の時刻は `usecase` で日本時間に変換しているので影響しない。
+- [.dockerignore](../.dockerignore) では、ビルドに渡すファイルを `go.mod`・`go.sum`・`.go` ファイルだけにしている。いったんすべて除外してから必要なものを戻す形なので、`.env` や鍵の JSON のような秘密情報が増えても、ビルド環境に持ち込まれない。go:embed などで Go 以外のファイルが必要になったら、`.dockerignore` に追加する。
+- 実行イメージは `scratch`（中身が空のイメージ）なので、OS の CA 証明書もタイムゾーン情報もない。そのため、次の 2 つを Dockerfile で用意している。手元では OS のものが使われるので、どちらかを外しても手元では問題が出ず、本番でだけおかしくなる。
+  - CA 証明書：ビルド用イメージ（golang の alpine 版）の `/etc/ssl/certs/ca-certificates.crt` を、実行イメージの同じ場所にコピーしている。外すと HTTPS 通信がすべて証明書の検証エラーで失敗する。ビルドのたびに最新のビルド用イメージから取り込まれるので、手動で更新する必要はない。
+  - タイムゾーン情報：`go build -tags timetzdata` でバイナリに埋め込んでいる。外すと `TZ=Asia/Tokyo` が効かず、ローカル時刻（ログの時刻など）が UTC になる。通知文の時刻は `usecase` で日本時間に変換しているので影響しない。
+- CA 証明書は、以前は `golang.org/x/crypto/x509roots/fallback` でバイナリに埋め込んでいた。このモジュールには日付入りの仮のバージョンしかなく、Dependabot が親の `golang.org/x/crypto` のバージョン番号と取り違えて更新に失敗し、Go の依存の更新 PR がすべて止まったため、今の方法に変えた。

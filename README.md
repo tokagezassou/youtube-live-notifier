@@ -66,6 +66,7 @@ YouTube Data API の利用枠（1日 10,000 ユニット）に収めるため、
 
 ```
 gcloud run deploy youtube-live-notifier \
+  --project youtube-live-notifier-test \
   --source . \
   --region asia-northeast1 \
   --no-allow-unauthenticated \
@@ -73,6 +74,8 @@ gcloud run deploy youtube-live-notifier \
 ```
 
 環境変数に変更が無いときには`--set-secrets=`の行は省略してよい。
+
+`--project` は省略しない。省略すると gcloud で今選んでいるプロジェクトが使われ、ほかのプロジェクトを選んでいると、そちらにデプロイしようとしてしまう。
 
 ## 保守
 
