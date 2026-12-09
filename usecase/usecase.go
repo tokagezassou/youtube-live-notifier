@@ -168,8 +168,18 @@ func startOfDayJST(t time.Time) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, jst)
 }
 
-// scheduledTimeText は、通知文に書く配信予定時刻 t を日本時間で返す。
-// 日付は now と同じ日なら「今日」、それ以外は「M/D(曜)」。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
+// clockText は、通知文に書く時刻 t を日本時間で、日付を付けずに返す。
+// ちょうどの時なら「H時」、それ以外は「H:MM」。例：「20時」「20:30」
+func clockText(t time.Time) string {
+	jstTime := t.In(jst)
+	if jstTime.Minute() == 0 {
+		return fmt.Sprintf("%d時", jstTime.Hour())
+	}
+	return fmt.Sprintf("%d:%02d", jstTime.Hour(), jstTime.Minute())
+}
+
+// scheduledTimeText は、通知文に書く配信予定時刻 t を日本時間で、日付を付けて返す。
+// 日付は now と同じ日なら「今日」、それ以外は「M/D(曜)」。時刻の書き方は clockText と同じ。
 // 例：「今日の20時」「12/10(木)の20:30」
 func scheduledTimeText(t, now time.Time) string {
 	japaneseWeekdays := [...]string{"日", "月", "火", "水", "木", "金", "土"}
@@ -182,10 +192,7 @@ func scheduledTimeText(t, now time.Time) string {
 		dateStr = fmt.Sprintf("%d/%d(%s)", jstTime.Month(), jstTime.Day(), japaneseWeekdays[jstTime.Weekday()])
 	}
 
-	if jstTime.Minute() == 0 {
-		return fmt.Sprintf("%sの%d時", dateStr, jstTime.Hour())
-	}
-	return fmt.Sprintf("%sの%d:%02d", dateStr, jstTime.Hour(), jstTime.Minute())
+	return dateStr + "の" + clockText(t)
 }
 
 func (u *NotifierUsecase) newStreamMessage(l model.LiveInfo, now time.Time) string {
@@ -198,11 +205,12 @@ func (u *NotifierUsecase) newStreamMessage(l model.LiveInfo, now time.Time) stri
 
 // remindMessage は、配信当日のリマインド通知の文面を組み立てる。
 // l.ScheduledStartTime には、送る直前に videos.list で取り直した配信予定時刻が入っている。
-func (u *NotifierUsecase) remindMessage(l model.LiveInfo, now time.Time) string {
-	timeStr := scheduledTimeText(l.ScheduledStartTime, now)
+// 送るのは今日の配信だけなので、時刻には日付を付けない（clockText。「20時」「20:30」）。
+func (u *NotifierUsecase) remindMessage(l model.LiveInfo) string {
+	timeStr := clockText(l.ScheduledStartTime)
 
 	message := fmt.Sprintf("<@&%s>\n", u.roleID)
-	message += "今日も" + timeStr + "時から配信やります！\nかまってかまって(^O^)\n"
+	message += "今日も" + timeStr + "から配信やります！\nかまってかまって(^O^)\n"
 	message += l.URL
 
 	return message
@@ -452,7 +460,7 @@ func (u *NotifierUsecase) RemindTodayStreams() (string, error) {
 			Status:             apiInfo.Status,
 			ScheduledStartTime: apiInfo.ScheduledStartTime,
 		}
-		if err := u.discordClient.SendMessage(u.remindMessage(info, now), u.roleID); err != nil {
+		if err := u.discordClient.SendMessage(u.remindMessage(info), u.roleID); err != nil {
 			log.Printf("リマインド通知エラー (ID: %s): %v", id, err)
 		} else {
 			log.Printf("リマインド通知を送信 (ID: %s, 予定: %s)", id, info.ScheduledStartTime)

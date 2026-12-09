@@ -140,6 +140,27 @@ func TestScheduledTimeText(t *testing.T) {
 	}
 }
 
+func TestClockText(t *testing.T) {
+	tests := []struct {
+		name string
+		t    time.Time
+		want string
+	}{
+		{"ちょうどの時", time.Date(2026, 12, 9, 20, 0, 0, 0, jst), "20時"},
+		{"分あり", time.Date(2026, 12, 9, 20, 30, 0, 0, jst), "20:30"},
+		{"分が1桁なら0で埋める", time.Date(2026, 12, 9, 20, 5, 0, 0, jst), "20:05"},
+		{"0時", time.Date(2026, 12, 10, 0, 0, 0, 0, jst), "0時"},
+		{"UTC でも日本時間で書く", time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC), "20時"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := clockText(tt.t); got != tt.want {
+				t.Errorf("clockText() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRemindCandidate(t *testing.T) {
 	tests := []struct {
 		name string
@@ -210,27 +231,53 @@ func TestRemindScheduled(t *testing.T) {
 }
 
 // TestMessagesContainTimeAndURL は、通知文にロールのメンション、配信予定時刻、URL が入ることを確かめる。
+// あわせて、時刻の前後の文字が重なっていない（「今日の今日の」「20時時」「20:30時」など）ことを確かめる。
 // 文面そのものは変えることがあるので確かめない。
 func TestMessagesContainTimeAndURL(t *testing.T) {
 	u := &NotifierUsecase{roleID: "123"}
-	l := model.LiveInfo{
-		ID:                 "abc",
-		URL:                "https://www.youtube.com/watch?v=abc",
-		ScheduledStartTime: time.Date(2026, 12, 9, 20, 0, 0, 0, jst),
+	url := "https://www.youtube.com/watch?v=abc"
+	at := func(hour, min int) model.LiveInfo {
+		return model.LiveInfo{
+			ID:                 "abc",
+			URL:                url,
+			ScheduledStartTime: time.Date(2026, 12, 9, hour, min, 0, 0, jst),
+		}
 	}
 
 	tests := []struct {
-		name string
-		msg  string
+		name    string
+		msg     string
+		want    []string
+		notWant []string
 	}{
-		{"枠立て通知", u.newStreamMessage(l, testNow)},
-		{"リマインド通知", u.remindMessage(l, testNow)},
+		{
+			"枠立て通知（ちょうどの時）", u.newStreamMessage(at(20, 0), testNow),
+			[]string{"<@&123>", "今日の20時", url}, []string{"20時時"},
+		},
+		{
+			"枠立て通知（分あり）", u.newStreamMessage(at(20, 30), testNow),
+			[]string{"<@&123>", "今日の20:30", url}, []string{"20:30時"},
+		},
+		{
+			// リマインドは今日の配信だけに送るので、日付（「今日の」）を付けない。
+			"リマインド通知（ちょうどの時）", u.remindMessage(at(20, 0)),
+			[]string{"<@&123>", "20時", url}, []string{"今日の", "20時時"},
+		},
+		{
+			"リマインド通知（分あり）", u.remindMessage(at(20, 30)),
+			[]string{"<@&123>", "20:30", url}, []string{"今日の", "20:30時"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, want := range []string{"<@&123>", "今日の20時", l.URL} {
+			for _, want := range tt.want {
 				if !strings.Contains(tt.msg, want) {
 					t.Errorf("通知文に %q が入っていない: %q", want, tt.msg)
+				}
+			}
+			for _, notWant := range tt.notWant {
+				if strings.Contains(tt.msg, notWant) {
+					t.Errorf("通知文に %q が入っている: %q", notWant, tt.msg)
 				}
 			}
 		})

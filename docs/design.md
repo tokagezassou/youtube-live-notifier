@@ -135,7 +135,9 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 - Discord Webhook で送る。送信者名とアイコンは [discord/discord.go](../discord/discord.go) で指定している。
 - アイコンは GitHub の main ブランチにある [assets/bot_icon.jpg](../assets/bot_icon.jpg) を raw URL で参照している。このファイルを移動・削除すると、通知のアイコンが表示されなくなる。
 - 通知の先頭で `DISCORD_ROLE_ID` のロールをメンションする。
-- 枠立て通知とリマインド通知の配信予定時刻は日本時間で書く。日付は当日なら「今日」、それ以外は「M/D(曜)」。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
+- 枠立て通知とリマインド通知の配信予定時刻は日本時間で書く。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
+  - 枠立て通知では時刻の前に日付を付ける。当日なら「今日の」、それ以外は「M/D(曜)の」。
+  - リマインド通知は当日の配信だけに送るので、日付を付けない。
 - 通知の文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。
 
 ## YouTube API キーの扱い
