@@ -210,7 +210,7 @@ func (u *NotifierUsecase) remindMessage(l model.LiveInfo) string {
 	timeStr := clockText(l.ScheduledStartTime)
 
 	message := fmt.Sprintf("<@&%s>\n", u.roleID)
-	message += "今日も" + timeStr + "から配信やります！\nかまってかまって(^O^)\n"
+	message += "こんもあ！\n今日も" + timeStr + "から配信やります！\nかまってかまって(^O^)\n"
 	message += l.URL
 
 	return message
