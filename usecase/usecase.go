@@ -129,8 +129,13 @@ func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, err
 			CreatedAt:          time.Now(),
 		}
 
-		if err := u.db.Save(doc); err != nil {
+		created, err := u.db.Create(doc)
+		if err != nil {
 			log.Printf("保存失敗のため通知スキップ (ID: %s): %v", info.ID, err)
+			continue
+		}
+		if !created {
+			log.Printf("ほかの処理が先に保存していたため通知スキップ (ID: %s)", info.ID)
 			continue
 		}
 

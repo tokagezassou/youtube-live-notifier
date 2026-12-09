@@ -20,7 +20,7 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 | `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定、配信予定時刻を更新する判定）と通知文の組み立て | なし |
 | `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http（RSS）、google.golang.org/api/youtube/v3（Data API） |
 | `discord` | Discord Webhook への送信 | net/http |
-| `repository` | Firestore への保存・取得・更新 | cloud.google.com/go/firestore |
+| `repository` | Firestore への保存・取得・更新 | cloud.google.com/go/firestore、google.golang.org/grpc（Firestore のエラーの種類の判定） |
 | `model` | package 間で受け渡すデータ型（`LiveInfo`）と配信状態の定数 | なし |
 
 ### 依存ルール
@@ -45,10 +45,10 @@ Cloud Scheduler から呼ばれる 3 つのエンドポイントがある。呼�
 1. RSS からチャンネルの最新動画の一覧を取得する。
 2. Firestore にすでにある動画 ID を除く。残りを新着候補とする。
 3. 新着候補を videos.list でまとめて問い合わせ、状態（`liveBroadcastContent`）と配信予定時刻を取得する。
-4. 次のどちらかに当てはまる枠だけを Firestore に保存する（`ShouldNotify = true`）。当てはまらないものは保存しないので、次回も新着候補になる。
+4. 次のどちらかに当てはまる枠だけを、Firestore にまだドキュメントがないときだけ作成する（`ShouldNotify = true`。`repository` の `Create`）。当てはまらないものは保存しないので、次回も新着候補になる。
    - 状態が `upcoming` で、配信予定時刻がある
    - 状態が `live`
-5. 状態が `upcoming` なら枠立て通知を送る。`live`（見つけた時点で配信が始まっていた）なら枠立て通知は送らない。この枠は続く開始チェックで開始通知の対象になる。
+5. 作成できた枠のうち、状態が `upcoming` なら枠立て通知を送る。ほかの処理が先に作成していたときは送らない（[通知の重複を防ぐ仕組み](#通知の重複を防ぐ仕組み) を参照）。`live`（見つけた時点で配信が始まっていた）なら枠立て通知は送らない。この枠は続く開始チェックで開始通知の対象になる。
 
 **開始チェック**（`checkStreamStarted`）
 
@@ -79,7 +79,14 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 
 ### 通知の重複を防ぐ仕組み
 
-枠立て通知・開始通知とも、Firestore への保存に成功してから通知を送る。保存に失敗したときは通知を送らない。通知の送信に失敗しても再送はしない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。
+枠立て通知・開始通知とも、Firestore への書き込みに成功してから通知を送る。書き込みに失敗したとき（書き込めたのに応答が届かずエラーになったときも含む）は通知を送らない。通知の送信に失敗しても再送はしない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。
+
+どちらの通知も、「Firestore の状態を変えられた処理だけが通知を送る」ようにしている。同じ枠を複数の処理が同時に扱うことがあるため。
+
+- 毎分の `/check` と 30 分ごとの `/check_by_search` は、どちらも毎時 0 分・30 分に動く。`/check` の処理が 1 分を超えると、次の `/check` とも重なる。
+- Cloud Scheduler は、エラー（500）を返した呼び出しを再試行することがある。再試行では、前の実行で通知した枠をもう一度扱う。
+
+枠立て通知では、新着の保存を、ドキュメントがないときだけ作成する書き方（Firestore の `Create`）にしている。作成できたときだけ枠立て通知を送り、すでにあれば送らない。ドキュメントがあっても上書きする書き方（`Set`）だと、同時に同じ新着を見つけた処理が両方とも保存に成功して、枠立て通知が 2 回送られる。また、開始通知を送って `ShouldNotify` を `false` にした枠を `true` に戻してしまい、開始通知も 2 回送られるおそれがある。
 
 開始通知では、`ShouldNotify` を `false` にする処理（`repository` の `StopNotify`）を Firestore のトランザクションにしている。「まだ `true` なら `false` にする」を 1 回の操作で行い、`false` にできたときだけ開始通知を送る。定期確認と毎分の開始チェックが同時に動き、同じ枠を `live` と判定することがあるため。トランザクションでないと、両方が `false` を保存して、開始通知が 2 回送られる。
 
