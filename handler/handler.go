@@ -62,3 +62,18 @@ func (h *YouTubeHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, msg)
 }
+
+func (h *YouTubeHandler) Remind(w http.ResponseWriter, r *http.Request) {
+	log.Println("[remind] 配信当日のリマインドのリクエストを受信しました")
+
+	msg, err := h.usecase.RemindTodayStreams()
+	if err != nil {
+		log.Printf("[Error][remind] %v", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+
+	log.Printf("[remind] 処理完了: %s", msg)
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, msg)
+}

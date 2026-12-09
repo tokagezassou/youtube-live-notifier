@@ -1,9 +1,11 @@
 package usecase
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/tokagezassou/youtube-live-notifier/model"
 	"github.com/tokagezassou/youtube-live-notifier/repository"
 )
 
@@ -102,6 +104,134 @@ func TestScheduleChanged(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := scheduleChanged(tt.stored, tt.fetched); got != tt.want {
 				t.Errorf("scheduleChanged() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// testNow はリマインドと通知文のテスト用の現在時刻（2026/12/9(水) 12:00 日本時間）。
+var testNow = time.Date(2026, 12, 9, 12, 0, 0, 0, jst)
+
+func TestScheduledTimeText(t *testing.T) {
+	tests := []struct {
+		name string
+		t    time.Time
+		now  time.Time
+		want string
+	}{
+		{"今日のちょうどの時", time.Date(2026, 12, 9, 20, 0, 0, 0, jst), testNow, "今日の20時"},
+		{"今日の分あり", time.Date(2026, 12, 9, 20, 30, 0, 0, jst), testNow, "今日の20:30"},
+		{"分が1桁なら0で埋める", time.Date(2026, 12, 9, 20, 5, 0, 0, jst), testNow, "今日の20:05"},
+		{"今日以外は日付と曜日", time.Date(2026, 12, 10, 20, 0, 0, 0, jst), testNow, "12/10(木)の20時"},
+		{"予定時刻が UTC でも日本時間で書く", time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC), testNow, "12/10(木)の0時"},
+		{
+			"現在時刻が UTC でも日本時間の日付で今日か判定する",
+			time.Date(2026, 12, 10, 20, 0, 0, 0, jst),
+			time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC), // 日本時間 12/10 0:30
+			"今日の20時",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := scheduledTimeText(tt.t, tt.now); got != tt.want {
+				t.Errorf("scheduledTimeText() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRemindCandidate(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  repository.StreamDocument
+		want bool
+	}{
+		{"前日に保存した枠は候補", repository.StreamDocument{CreatedAt: time.Date(2026, 12, 8, 20, 0, 0, 0, jst)}, true},
+		{"前日の23:59:59に保存した枠は候補", repository.StreamDocument{CreatedAt: time.Date(2026, 12, 8, 23, 59, 59, 0, jst)}, true},
+		{"2日前に保存した枠は候補", repository.StreamDocument{CreatedAt: time.Date(2026, 12, 7, 20, 0, 0, 0, jst)}, true},
+		{"当日の0時に保存した枠は候補にしない", repository.StreamDocument{CreatedAt: time.Date(2026, 12, 9, 0, 0, 0, 0, jst)}, false},
+		{"当日の朝に保存した枠は候補にしない", repository.StreamDocument{CreatedAt: time.Date(2026, 12, 9, 8, 0, 0, 0, jst)}, false},
+		{
+			"保存した時刻が UTC でも日本時間の日付で判定する（UTC では前日でも日本時間で当日なら候補にしない）",
+			repository.StreamDocument{CreatedAt: time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)}, // 日本時間 12/9 0:00
+			false,
+		},
+		{
+			"リマインド済みの枠は候補にしない",
+			repository.StreamDocument{CreatedAt: time.Date(2026, 12, 8, 20, 0, 0, 0, jst), Reminded: true},
+			false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := remindCandidate(testNow, tt.doc); got != tt.want {
+				t.Errorf("remindCandidate() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRemindScheduled(t *testing.T) {
+	upcoming := func(t time.Time) model.LiveInfo {
+		return model.LiveInfo{Status: model.StatusUpcoming, ScheduledStartTime: t}
+	}
+
+	tests := []struct {
+		name    string
+		fetched model.LiveInfo
+		want    bool
+	}{
+		{"今日の夜に予定している枠には送る", upcoming(time.Date(2026, 12, 9, 20, 0, 0, 0, jst)), true},
+		{"今日の23:59に予定している枠には送る", upcoming(time.Date(2026, 12, 9, 23, 59, 0, 0, jst)), true},
+		{"予定時刻が UTC でも日本時間で今日なら送る", upcoming(time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)), true},
+		{"明日の0時に予定している枠には送らない", upcoming(time.Date(2026, 12, 10, 0, 0, 0, 0, jst)), false},
+		{"明日に延期された枠には送らない", upcoming(time.Date(2026, 12, 10, 20, 0, 0, 0, jst)), false},
+		{"予定時刻を過ぎた枠には送らない", upcoming(time.Date(2026, 12, 9, 10, 0, 0, 0, jst)), false},
+		{"予定時刻がちょうど今の枠には送らない", upcoming(testNow), false},
+		{"予定時刻がない枠には送らない", upcoming(time.Time{}), false},
+		{
+			"配信が始まっている枠には送らない",
+			model.LiveInfo{Status: model.StatusLive, ScheduledStartTime: time.Date(2026, 12, 9, 20, 0, 0, 0, jst)},
+			false,
+		},
+		{
+			"ライブ配信ではなくなった枠には送らない",
+			model.LiveInfo{Status: model.StatusNone, ScheduledStartTime: time.Date(2026, 12, 9, 20, 0, 0, 0, jst)},
+			false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := remindScheduled(testNow, tt.fetched); got != tt.want {
+				t.Errorf("remindScheduled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestMessagesContainTimeAndURL は、通知文にロールのメンション、配信予定時刻、URL が入ることを確かめる。
+// 文面そのものは変えることがあるので確かめない。
+func TestMessagesContainTimeAndURL(t *testing.T) {
+	u := &NotifierUsecase{roleID: "123"}
+	l := model.LiveInfo{
+		ID:                 "abc",
+		URL:                "https://www.youtube.com/watch?v=abc",
+		ScheduledStartTime: time.Date(2026, 12, 9, 20, 0, 0, 0, jst),
+	}
+
+	tests := []struct {
+		name string
+		msg  string
+	}{
+		{"枠立て通知", u.newStreamMessage(l, testNow)},
+		{"リマインド通知", u.remindMessage(l, testNow)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, want := range []string{"<@&123>", "今日の20時", l.URL} {
+				if !strings.Contains(tt.msg, want) {
+					t.Errorf("通知文に %q が入っていない: %q", want, tt.msg)
+				}
 			}
 		})
 	}

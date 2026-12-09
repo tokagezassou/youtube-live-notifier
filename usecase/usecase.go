@@ -19,6 +19,9 @@ const (
 	startCheckAfter  = 250 * time.Minute
 )
 
+// jst は日本時間。通知文の日時と、リマインド通知の「今日」「前日以前」の判定に使う。
+var jst = time.FixedZone("Asia/Tokyo", 9*60*60)
+
 type NotifierUsecase struct {
 	youtubeClient *youtube.Client
 	// db            *repository.MemoryDB
@@ -140,7 +143,7 @@ func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, err
 		}
 
 		if info.Status == model.StatusUpcoming {
-			message := u.newStreamMessage(info)
+			message := u.newStreamMessage(info, time.Now())
 			if err := u.discordClient.SendMessage(message, u.roleID); err != nil {
 				log.Printf("枠立て通知エラー (ID: %s): %v", info.ID, err)
 			} else {
@@ -152,33 +155,54 @@ func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, err
 	return "新着を確認しました", nil
 }
 
-func (u *NotifierUsecase) newStreamMessage(l model.LiveInfo) string {
-	jst := time.FixedZone("Asia/Tokyo", 9*60*60)
-	japaneseWeekdays := []string{"日", "月", "火", "水", "木", "金", "土"}
+// sameDateJST は、a と b が日本時間で同じ日付かを返す。
+func sameDateJST(a, b time.Time) bool {
+	ay, am, ad := a.In(jst).Date()
+	by, bm, bd := b.In(jst).Date()
+	return ay == by && am == bm && ad == bd
+}
 
-	jstTime := l.ScheduledStartTime.In(jst)
-	weekdayIdx := jstTime.Weekday()
-	weekdayStr := japaneseWeekdays[weekdayIdx]
+// startOfDayJST は、t の日付（日本時間）の 0 時を返す。
+func startOfDayJST(t time.Time) time.Time {
+	y, m, d := t.In(jst).Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, jst)
+}
 
-	now := time.Now().In(jst)
+// scheduledTimeText は、通知文に書く配信予定時刻 t を日本時間で返す。
+// 日付は now と同じ日なら「今日」、それ以外は「M/D(曜)」。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
+// 例：「今日の20時」「12/10(木)の20:30」
+func scheduledTimeText(t, now time.Time) string {
+	japaneseWeekdays := [...]string{"日", "月", "火", "水", "木", "金", "土"}
+	jstTime := t.In(jst)
+
 	var dateStr string
-	if jstTime.Year() == now.Year() &&
-		jstTime.Month() == now.Month() &&
-		jstTime.Day() == now.Day() {
+	if sameDateJST(jstTime, now) {
 		dateStr = "今日"
 	} else {
-		dateStr = fmt.Sprintf("%d/%d(%s)", jstTime.Month(), jstTime.Day(), weekdayStr)
+		dateStr = fmt.Sprintf("%d/%d(%s)", jstTime.Month(), jstTime.Day(), japaneseWeekdays[jstTime.Weekday()])
 	}
 
-	var timeStr string
 	if jstTime.Minute() == 0 {
-		timeStr = fmt.Sprintf("%sの%d時", dateStr, jstTime.Hour())
-	} else {
-		timeStr = fmt.Sprintf("%sの%d:%02d", dateStr, jstTime.Hour(), jstTime.Minute())
+		return fmt.Sprintf("%sの%d時", dateStr, jstTime.Hour())
 	}
+	return fmt.Sprintf("%sの%d:%02d", dateStr, jstTime.Hour(), jstTime.Minute())
+}
+
+func (u *NotifierUsecase) newStreamMessage(l model.LiveInfo, now time.Time) string {
+	message := fmt.Sprintf("<@&%s>\n", u.roleID)
+	message += scheduledTimeText(l.ScheduledStartTime, now) + "から配信予定の枠立てました！高評価よろしくもーあちっ！\n"
+	message += l.URL
+
+	return message
+}
+
+// remindMessage は、配信当日のリマインド通知の文面を組み立てる。
+// l.ScheduledStartTime には、送る直前に videos.list で取り直した配信予定時刻が入っている。
+func (u *NotifierUsecase) remindMessage(l model.LiveInfo, now time.Time) string {
+	timeStr := scheduledTimeText(l.ScheduledStartTime, now)
 
 	message := fmt.Sprintf("<@&%s>\n", u.roleID)
-	message += timeStr + "から配信予定の枠立てました！高評価よろしくもーあちっ！\n"
+	message += "今日も" + timeStr + "時から配信やります！\nかまってかまって(^O^)\n"
 	message += l.URL
 
 	return message
@@ -351,6 +375,92 @@ func (u *NotifierUsecase) RefreshAndNotify() (string, error) {
 
 	return fmt.Sprintf("【定期確認】 %d件を確認しました（予定時刻の更新: %d件、開始通知: %d件）",
 		len(targets), updatedCount, notifiedCount), nil
+}
+
+// remindCandidate は、枠がリマインド通知の候補（videos.list で問い合わせ直す枠）かを返す。
+// まだリマインド通知を送っておらず、前日以前（日本時間）に保存した枠が候補になる。
+// 保存した時刻（CreatedAt）は枠立て通知を送った時刻なので、当日に枠立て通知を送った枠にはリマインドしない。
+func remindCandidate(now time.Time, doc repository.StreamDocument) bool {
+	return !doc.Reminded && doc.CreatedAt.Before(startOfDayJST(now))
+}
+
+// remindScheduled は、videos.list で取り直した状態 fetched から、リマインド通知を送る枠かを返す。
+// 状態が upcoming で、配信予定時刻が今日（日本時間）の now より後の枠に送る。
+// 予定時刻を過ぎてもまだ始まっていない枠には送らない。
+func remindScheduled(now time.Time, fetched model.LiveInfo) bool {
+	if fetched.Status != model.StatusUpcoming || fetched.ScheduledStartTime.IsZero() {
+		return false
+	}
+	return sameDateJST(fetched.ScheduledStartTime, now) && fetched.ScheduledStartTime.After(now)
+}
+
+// RemindTodayStreams は、前日以前に立てられた今日の配信の枠に、リマインド通知を送る。
+// 間違った情報（中止・延期された枠、変わる前の予定時刻）で送らないよう、送る直前に監視中の枠を videos.list で
+// 問い合わせ直し、通知文の時刻も取り直した値で書く。
+//
+// リマインドしたことを保存してから通知を送る。ほかの処理が先に保存していたとき（Cloud Scheduler の再試行など）は送らない。
+func (u *NotifierUsecase) RemindTodayStreams() (string, error) {
+	targets, err := u.db.GetShouldNotifyStreams()
+	if err != nil {
+		return "", fmt.Errorf("通知対象取得エラー: %w", err)
+	}
+
+	now := time.Now()
+	var ids []string
+	docs := make(map[string]repository.StreamDocument, len(targets))
+	for _, t := range targets {
+		if remindCandidate(now, t) {
+			ids = append(ids, t.ID)
+			docs[t.ID] = t
+		}
+	}
+	if len(ids) == 0 {
+		return "【リマインド】 候補なし", nil
+	}
+
+	apiDetails, err := u.youtubeClient.FetchStreamDetails(ids)
+	if err != nil {
+		return "", fmt.Errorf("リマインドの枠の確認エラー: %w", err)
+	}
+
+	sentCount := 0
+	for _, id := range ids {
+		apiInfo, exists := apiDetails[id]
+		if !exists {
+			log.Printf("警告: APIから動画データが返されなかったためリマインドしません (ID: %s)", id)
+			continue
+		}
+		if !remindScheduled(now, apiInfo) {
+			continue
+		}
+
+		marked, err := u.db.MarkReminded(id)
+		if err != nil {
+			log.Printf("保存失敗のためリマインドをスキップ (ID: %s): %v", id, err)
+			continue
+		}
+		if !marked {
+			log.Printf("ほかの処理が先にリマインドを記録していたためスキップ (ID: %s)", id)
+			continue
+		}
+
+		doc := docs[id]
+		info := model.LiveInfo{
+			ID:                 doc.ID,
+			Title:              doc.Title,
+			URL:                doc.URL,
+			Status:             apiInfo.Status,
+			ScheduledStartTime: apiInfo.ScheduledStartTime,
+		}
+		if err := u.discordClient.SendMessage(u.remindMessage(info, now), u.roleID); err != nil {
+			log.Printf("リマインド通知エラー (ID: %s): %v", id, err)
+		} else {
+			log.Printf("リマインド通知を送信 (ID: %s, 予定: %s)", id, info.ScheduledStartTime)
+			sentCount++
+		}
+	}
+
+	return fmt.Sprintf("【リマインド】 %d件を確認しました（リマインド通知: %d件）", len(ids), sentCount), nil
 }
 
 func (u *NotifierUsecase) SearchAndNotify() (string, error) {

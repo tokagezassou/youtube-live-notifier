@@ -17,7 +17,7 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 | `main.go` | 設定の読み込み、各クライアントの生成と組み立て、HTTP のルーティング、サーバーの起動 | godotenv |
 | `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か） | 標準ライブラリのみ |
 | `handler` | HTTP リクエストを受けて usecase を呼び、結果を HTTP レスポンスにする | net/http |
-| `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定、配信予定時刻を更新する判定）と通知文の組み立て | なし |
+| `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定、配信予定時刻を更新する判定、リマインドする判定）と通知文の組み立て | なし |
 | `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http（RSS）、google.golang.org/api/youtube/v3（Data API） |
 | `discord` | Discord Webhook への送信 | net/http |
 | `repository` | Firestore への保存・取得・更新 | cloud.google.com/go/firestore、google.golang.org/grpc（Firestore のエラーの種類の判定） |
@@ -34,7 +34,7 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 
 ## 処理の流れ
 
-Cloud Scheduler から呼ばれる 3 つのエンドポイントがある。呼び出し間隔とその理由は [README.md の「実行スケジュール」](../README.md#実行スケジュール) を参照。
+Cloud Scheduler から呼ばれる 4 つのエンドポイントがある。呼び出し間隔とその理由は [README.md の「実行スケジュール」](../README.md#実行スケジュール) を参照。
 
 ### `/check` → `CheckAndNotify`
 
@@ -77,11 +77,27 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
    - `live`・`none`：開始チェックと同じ処理（`applyStatus`）を行う。予定よりかなり早く配信が始まり、開始チェックの監視時間帯の前だった場合も、ここで開始通知を送る。
    - API の結果に含まれなかった：何もしない。
 
+### `/remind` → `RemindTodayStreams`
+
+配信当日のリマインド。毎日 12 時に、前日以前に立てられた今日の配信の枠へリマインド通知を送る。
+
+1. Firestore から `ShouldNotify = true` の枠を取得し、次の両方に当てはまる枠を候補にする（`remindCandidate`）。
+   - まだリマインド通知を送っていない（`Reminded = false`）
+   - 保存した時刻（`CreatedAt`）が前日以前（日本時間）
+2. 候補をまとめて videos.list で問い合わせ、状態と配信予定時刻を取り直す。中止・延期された枠や、変わる前の予定時刻でリマインドしないため。
+3. 状態が `upcoming` で、取り直した配信予定時刻が今日（日本時間）のまだ来ていない時刻の枠に、リマインド通知を送る（`remindScheduled`）。通知文の時刻は取り直した値で書く。`Reminded = true` を保存できてから送る（[通知の重複を防ぐ仕組み](#通知の重複を防ぐ仕組み) を参照）。
+   - 予定時刻を過ぎてもまだ始まっていない枠には送らない。
+   - API の結果に含まれなかった枠、`upcoming` でない枠、予定日が今日でなくなった枠には送らない。Firestore の予定時刻の更新や監視の終了はここでは行わず、開始チェックと定期確認に任せる。
+
+「前日以前に立てられた」は、YouTube 側の公開日時（`publishedAt`）ではなく、bot が保存した時刻（`CreatedAt`）で判定している。`CreatedAt` は枠立て通知を送った時刻なので、同じ日に枠立て通知とリマインド通知を両方送らない、という目的にそのまま合うため。
+
+リマインド通知は 1 つの枠に 1 回だけ送る。リマインドした後で予定が別の日に変わっても、変わった先の日にもう一度は送らない。
+
 ### 通知の重複を防ぐ仕組み
 
-枠立て通知・開始通知とも、Firestore への書き込みに成功してから通知を送る。書き込みに失敗したとき（書き込めたのに応答が届かずエラーになったときも含む）は通知を送らない。通知の送信に失敗しても再送はしない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。
+枠立て通知・開始通知・リマインド通知とも、Firestore への書き込みに成功してから通知を送る。書き込みに失敗したとき（書き込めたのに応答が届かずエラーになったときも含む）は通知を送らない。通知の送信に失敗しても再送はしない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。
 
-どちらの通知も、「Firestore の状態を変えられた処理だけが通知を送る」ようにしている。同じ枠を複数の処理が同時に扱うことがあるため。
+どの通知も、「Firestore の状態を変えられた処理だけが通知を送る」ようにしている。同じ枠を複数の処理が同時に扱うことがあるため。
 
 - 毎分の `/check` と 30 分ごとの `/check_by_search` は、どちらも毎時 0 分・30 分に動く。`/check` の処理が 1 分を超えると、次の `/check` とも重なる。
 - Cloud Scheduler は、エラー（500）を返した呼び出しを再試行することがある。再試行では、前の実行で通知した枠をもう一度扱う。
@@ -89,6 +105,8 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 枠立て通知では、新着の保存を、ドキュメントがないときだけ作成する書き方（Firestore の `Create`）にしている。作成できたときだけ枠立て通知を送り、すでにあれば送らない。ドキュメントがあっても上書きする書き方（`Set`）だと、同時に同じ新着を見つけた処理が両方とも保存に成功して、枠立て通知が 2 回送られる。また、開始通知を送って `ShouldNotify` を `false` にした枠を `true` に戻してしまい、開始通知も 2 回送られるおそれがある。
 
 開始通知では、`ShouldNotify` を `false` にする処理（`repository` の `StopNotify`）を Firestore のトランザクションにしている。「まだ `true` なら `false` にする」を 1 回の操作で行い、`false` にできたときだけ開始通知を送る。定期確認と毎分の開始チェックが同時に動き、同じ枠を `live` と判定することがあるため。トランザクションでないと、両方が `false` を保存して、開始通知が 2 回送られる。
+
+リマインド通知では、`Reminded` を `true` にする処理（`repository` の `MarkReminded`）を、`StopNotify` と同じくトランザクションにしている。「まだ `false` なら `true` にする」を 1 回の操作で行い、`true` にできたときだけリマインド通知を送る。Cloud Scheduler が再試行したときに、同じ枠に 2 回送らないため。
 
 定期確認で予定時刻を更新するとき（`UpdateScheduledStartTime`）は、`ScheduledStartTime` だけを書き換える。ドキュメント全体を保存し直すと、同時に `false` にされた `ShouldNotify` を `true` に戻してしまうおそれがあるため。
 
@@ -105,7 +123,8 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 | `URL` | 動画の URL |
 | `ScheduledStartTime` | 配信予定時刻（ない場合はゼロ値）。定期確認（`/refresh`）で最新の値に更新する |
 | `ShouldNotify` | `true` の間は開始チェックと定期確認の監視対象 |
-| `CreatedAt` | 保存した時刻 |
+| `CreatedAt` | 保存した時刻。リマインド通知の「前日以前に立てられた」の判定にも使う |
+| `Reminded` | 配信当日のリマインド通知を送ったか。このフィールドを足す前に保存したドキュメントにはないが、読み込むと `false` になる |
 
 - `streams` にドキュメントがある動画は「検出済み」として、新着候補から外れる。
 - ドキュメントを削除する処理はない。
@@ -116,7 +135,7 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 - Discord Webhook で送る。送信者名とアイコンは [discord/discord.go](../discord/discord.go) で指定している。
 - アイコンは GitHub の main ブランチにある [assets/bot_icon.jpg](../assets/bot_icon.jpg) を raw URL で参照している。このファイルを移動・削除すると、通知のアイコンが表示されなくなる。
 - 通知の先頭で `DISCORD_ROLE_ID` のロールをメンションする。
-- 枠立て通知の配信予定時刻は日本時間で書く。日付は当日なら「今日」、それ以外は「M/D(曜)」。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
+- 枠立て通知とリマインド通知の配信予定時刻は日本時間で書く。日付は当日なら「今日」、それ以外は「M/D(曜)」。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
 - 通知の文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。
 
 ## YouTube API キーの扱い

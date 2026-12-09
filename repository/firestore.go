@@ -20,6 +20,9 @@ type StreamDocument struct {
 	ScheduledStartTime time.Time
 	ShouldNotify       bool
 	CreatedAt          time.Time
+	// Reminded は、配信当日のリマインド通知を送ったか。このフィールドを足す前に保存したドキュメントにはないが、
+	// 読み込むと false になる。
+	Reminded bool
 }
 
 type FirestoreDB struct {
@@ -101,6 +104,44 @@ func (db *FirestoreDB) StopNotify(id string) (bool, error) {
 		return false, fmt.Errorf("Firestore監視終了 (ID: %s): %w", id, err)
 	}
 	return stopped, nil
+}
+
+// MarkReminded は、枠の Reminded を true にして、リマインド通知を送ったことを記録する。
+// Reminded がまだ false のときだけ true にし、true にできたら true を返す。
+// すでに true だった（ほかの処理が先に記録していた）ときは、何もせず false を返す。
+// 確認と書き込みをトランザクションで 1 回の操作にして、同じ枠にリマインド通知が 2 回送られないようにする。
+// 理由は docs/design.md の「通知の重複を防ぐ仕組み」を参照。
+func (db *FirestoreDB) MarkReminded(id string) (bool, error) {
+	ctx := context.Background()
+	ref := db.client.Collection("streams").Doc(id)
+
+	var marked bool
+	err := db.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		// 競合したときは関数ごとやり直されるので、毎回初期化する。
+		marked = false
+
+		snap, err := tx.Get(ref)
+		if err != nil {
+			return err
+		}
+		var s StreamDocument
+		if err := snap.DataTo(&s); err != nil {
+			return err
+		}
+		if s.Reminded {
+			return nil
+		}
+
+		if err := tx.Update(ref, []firestore.Update{{Path: "Reminded", Value: true}}); err != nil {
+			return err
+		}
+		marked = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("Firestoreリマインド記録 (ID: %s): %w", id, err)
+	}
+	return marked, nil
 }
 
 // UpdateScheduledStartTime は、枠の配信予定時刻だけを書き換える。
