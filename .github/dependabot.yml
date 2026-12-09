@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # Dockerfile のベースイメージ（golang, alpine）
+  # Dockerfile のビルド用ベースイメージ（golang）。実行用の scratch は空のイメージなので更新対象ではない
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

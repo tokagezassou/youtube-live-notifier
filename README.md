@@ -22,11 +22,13 @@ Cloud Scheduler ──(認証付きで定期呼び出し)──▶ Cloud Run
 | GitHub | `tokagezassou/youtube-live-notifier`|
 | 実行環境 | Cloud Run（サービス名: `youtube-live-notifier` / リージョン: `asia-northeast1`） |
 | 呼び出し | Cloud Scheduler（2ジョブ。下記「実行スケジュール」参照）。Cloud Run は認証必須で、Scheduler のサービスアカウントのみ起動可能 |
-| データベース | Firestore（`<データベース名>`） |
+| データベース | Firestore（`youtube-live-notifier-db`） |
 | 言語 | Go（バージョンは `go.mod` を参照） |
-| コンテナ | `Dockerfile`（ビルド: golang-alpine / 実行: alpine、一般ユーザーで実行） |
+| コンテナ | `Dockerfile`（ビルド: golang-alpine / 実行: scratch、一般ユーザー（UID 10001）で実行） |
 
 命名にtestが入っているのは、配信者に権限を譲渡して配信者環境で動かしてもらう想定だったため。実際には保守運用の観点から権限譲渡を行わずに、私の環境で動かし続けている。
+
+package 構成、通知の判定ロジック、Firestore のデータ構造は [docs/design.md](docs/design.md) を参照。
 
 ## 実行スケジュール
 
@@ -52,9 +54,10 @@ YouTube Data API の利用枠（1日 10,000 ユニット）に収めるため、
 |---|---|
 | `YOUTUBE_CHANNEL_ID` | 監視する YouTube チャンネルの ID |
 | `YOUTUBE_API_KEY` | YouTube Data API キー |
-| `DISCORD_WEBHOOK_URL` | 通知先の Discord Webhook URL） |
+| `DISCORD_WEBHOOK_URL` | 通知先の Discord Webhook URL |
 | `DISCORD_ROLE_ID` | 通知でメンションする Discord ロールの ID |
 | `GCP_PROJECT_ID` | Firestore に接続する Google Cloud プロジェクトの ID（`main.go` で読み込み） |
+| `FIRESTORE_CREDENTIALS_PATH` | Firestore に接続するサービスアカウント鍵ファイルのパス（`main.go` で読み込み）。ローカル実行用で、Cloud Run では設定しない（未設定のときは実行環境のサービスアカウントで接続する） |
 | `PORT` | 待ち受けポート（Dockerfile で 8080 を指定） |
 
 ローカルでは `.env` に記述する。
@@ -74,7 +77,7 @@ gcloud run deploy youtube-live-notifier \
 ## 保守
 
 ### 自動チェック
-- **govulncheck**（`.github/workflows/govulncheck.yml`）: 毎週月曜と main への push 時に実行。脆弱性があると失敗し、メールで通知される。
+- **govulncheck**（`.github/workflows/govulncheck.yml`）: 毎週金曜 19:00（日本時間）、main への push 時、PR の作成・更新時に実行（Actions タブから手動でも実行できる）。ソースコードと、Dockerfile でビルドした本番と同じバイナリの両方を検査する。脆弱性があると失敗し、メールで通知される。
 - **Dependabot**（`.github/dependabot.yml`）: 毎週月曜に Go の依存・Docker イメージ・Actions の更新 PR を作成する。
 
 ### 通知が来たら

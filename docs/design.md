@@ -1,0 +1,102 @@
+# 設計
+
+package の構成、通知を判定する処理の流れ、Firestore のデータ、ビルドと実行環境について書く。インフラ構成・実行スケジュール・API 利用枠の計算は [README.md](../README.md) を参照。
+
+## package 構成と依存の向き
+
+```
+main.go ──▶ config, handler, usecase, youtube, discord, repository
+handler ──▶ usecase
+usecase ──▶ youtube, discord, repository, model
+youtube ──▶ model
+config, discord, repository, model ──▶ （リポジトリ内のほかの package には依存しない）
+```
+
+| package | 責務 | 主な外部依存 |
+|---|---|---|
+| `main.go` | 設定の読み込み、各クライアントの生成と組み立て、HTTP のルーティング、サーバーの起動 | godotenv |
+| `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か） | 標準ライブラリのみ |
+| `handler` | HTTP リクエストを受けて usecase を呼び、結果を HTTP レスポンスにする | net/http |
+| `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定）と通知文の組み立て | なし |
+| `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http |
+| `discord` | Discord Webhook への送信 | net/http |
+| `repository` | Firestore への保存と取得 | cloud.google.com/go/firestore |
+| `model` | package 間で受け渡すデータ型（`LiveInfo`）と配信状態の定数 | なし |
+
+### 依存ルール
+
+- Firestore（cloud.google.com/go/firestore）に依存するのは `repository` だけにする。DB を差し替えても影響を `repository` の中に収めるため。
+- YouTube・Discord との HTTP 通信は `youtube`・`discord` に閉じ込める。`usecase` から直接 HTTP を呼ばない。
+- `usecase` は net/http や cloud.google.com/go/firestore を直接 import しない。HTTP の受け付けは `handler`、DB の操作は `repository` に置く。
+- `model` はリポジトリ内のほかの package に依存しない。
+- 環境変数を読むのは `main.go` と `config` だけにする。
+
+## 処理の流れ
+
+Cloud Scheduler から呼ばれる 2 つのエンドポイントがある。呼び出し間隔とその理由は [README.md の「実行スケジュール」](../README.md#実行スケジュール) を参照。
+
+### `/check` → `CheckAndNotify`
+
+新着チェックと開始チェックを、この順に続けて行う。
+
+**新着チェック**（`checkNewStreams` → `processNewStreams`）
+
+1. RSS からチャンネルの最新動画の一覧を取得する。
+2. Firestore にすでにある動画 ID を除く。残りを新着候補とする。
+3. 新着候補を videos.list でまとめて問い合わせ、状態（`liveBroadcastContent`）と配信予定時刻を取得する。
+4. 次のどちらかに当てはまる枠だけを Firestore に保存する（`ShouldNotify = true`）。当てはまらないものは保存しないので、次回も新着候補になる。
+   - 状態が `upcoming` で、配信予定時刻がある
+   - 状態が `live`
+5. 状態が `upcoming` なら枠立て通知を送る。`live`（見つけた時点で配信が始まっていた）なら枠立て通知は送らない。この枠は続く開始チェックで開始通知の対象になる。
+
+**開始チェック**（`checkStreamStarted`）
+
+1. Firestore から `ShouldNotify = true` の枠を取得する。
+2. 配信予定時刻から 250 分を過ぎた枠は `ShouldNotify = false` にして監視をやめる。予定時刻がない枠は、保存した時刻（`CreatedAt`）から数える。
+3. 配信予定時刻の 130 分前から 250 分後までの枠だけを videos.list で問い合わせる。予定時刻がない枠は毎回問い合わせる。
+4. 問い合わせた結果に応じて次のようにする。
+   - `live`：`ShouldNotify = false` を保存してから開始通知を送る。
+   - `none`（ライブ配信ではなくなった）：`ShouldNotify = false` にして監視をやめる。
+   - API の結果に含まれなかった（削除・非公開など）：何もしない。次回また問い合わせる。
+
+### `/check_by_search` → `SearchAndNotify`
+
+search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検索し、新着チェックと同じ `processNewStreams` に渡す。RSS で拾えなかった枠を補うためのもの。
+
+### 通知の重複を防ぐ仕組み
+
+枠立て通知・開始通知とも、Firestore への保存に成功してから通知を送る。保存に失敗したときは通知を送らない。通知の送信に失敗しても再送はしない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。
+
+## Firestore のデータ
+
+- データベース：`youtube-live-notifier-db`（[repository/firestore.go](../repository/firestore.go) に固定で書いている）
+- コレクション：`streams`。ドキュメント ID は YouTube の動画 ID。
+- ドキュメントの中身は `repository.StreamDocument` をそのまま保存したもの。
+
+| フィールド | 内容 |
+|---|---|
+| `ID` | 動画 ID |
+| `Title` | 動画のタイトル |
+| `URL` | 動画の URL |
+| `ScheduledStartTime` | 配信予定時刻（ない場合はゼロ値） |
+| `ShouldNotify` | `true` の間は開始チェックの監視対象 |
+| `CreatedAt` | 保存した時刻 |
+
+- `streams` にドキュメントがある動画は「検出済み」として、新着候補から外れる。
+- ドキュメントを削除する処理はない。
+- `StreamDocument` には Firestore 用のタグを付けていないので、Go のフィールド名がそのまま Firestore のフィールド名になる。フィールド名を変えると既存のデータと合わなくなる（`ShouldNotify` はクエリでも名前を指定している）。
+
+## 通知
+
+- Discord Webhook で送る。送信者名とアイコンは [discord/discord.go](../discord/discord.go) で指定している。
+- アイコンは GitHub の main ブランチにある [assets/bot_icon.jpg](../assets/bot_icon.jpg) を raw URL で参照している。このファイルを移動・削除すると、通知のアイコンが表示されなくなる。
+- 通知の先頭で `DISCORD_ROLE_ID` のロールをメンションする。
+- 枠立て通知の配信予定時刻は日本時間で書く。日付は当日なら「今日」、それ以外は「M/D(曜)」。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
+- 通知の文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。
+
+## ビルドと実行環境
+
+- Cloud Run 上で、[Dockerfile](../Dockerfile) でビルドしたコンテナとして動く。
+- 実行イメージは `scratch`（中身が空のイメージ）なので、OS の CA 証明書もタイムゾーン情報もない。そのため次の 2 つをバイナリに埋め込んでいる。手元では OS のものが使われるため、外しても手元では問題が出ず、本番でだけおかしくなる。
+  - CA 証明書：[main.go](../main.go) の `golang.org/x/crypto/x509roots/fallback` の import。外すと HTTPS 通信が失敗する。
+  - タイムゾーン情報：Dockerfile の `go build -tags timetzdata`。外すと `TZ=Asia/Tokyo` が効かず、ローカル時刻（ログの時刻など）が UTC になる。通知文の時刻は `usecase` で日本時間に変換しているので影響しない。
