@@ -110,7 +110,15 @@ YouTube Data API は API キーで認証する。エラーはそのままログ�
 ## ビルドと実行環境
 
 - Cloud Run 上で、[Dockerfile](../Dockerfile) でビルドしたコンテナとして動く。
-- [.dockerignore](../.dockerignore) では、ビルドに渡すファイルを `go.mod`・`go.sum`・`.go` ファイルだけにしている。いったんすべて除外してから必要なものを戻す形なので、`.env` や鍵の JSON のような秘密情報が増えても、ビルド環境に持ち込まれない。go:embed などで Go 以外のファイルが必要になったら、`.dockerignore` に追加する。
+- デプロイ（`gcloud run deploy --source .`）では、ソースを Cloud Build にアップロードして、そこでイメージをビルドする。
+  - **アップロードするファイル**：`.gcloudignore` がないので、gcloud は `.gitignore` に書かれたファイルを除いてアップロードする。
+  - **Cloud Build のビルダー**：Cloud Build は Docker の旧方式のビルダーでビルドする。手元の Docker や GitHub Actions は新方式（BuildKit）なので、Dockerfile や `.dockerignore` の書き方によっては、手元では通るのに Cloud Build では失敗することがある。Dockerfile や `.dockerignore` を変えたら、手元で `DOCKER_BUILDKIT=0` を付けて旧方式でもビルドできることを確かめる。
+- [.dockerignore](../.dockerignore) では、`.env`・ルートの JSON ファイル（サービスアカウント鍵）・`.git` をビルドに渡さないようにしている。手元で `docker build` したときに、秘密情報がビルド環境にコピーされないようにするため。
+  - 除外するものを並べる書き方にしている。「`*` ですべて除外し、`!` で必要なものだけ戻す」書き方は、旧方式のビルダーではサブディレクトリのファイルを戻せず、ビルドが失敗する（実際に一度、これでデプロイに失敗した）。
+- **秘密情報のファイルを増やすときは、`.gitignore` と `.dockerignore` の両方に追加する。**
+  - `.gitignore`：コミットしないためと、デプロイ時に Cloud Build へアップロードしないため。
+  - `.dockerignore`：手元でビルドしたときに、ビルド環境へ持ち込まないため。
+  - 今の書き方では、`.env` とルートの `*.json` 以外の名前のファイルは自動では除外されない。
 - 実行イメージは `scratch`（中身が空のイメージ）なので、OS の CA 証明書もタイムゾーン情報もない。そのため、次の 2 つを Dockerfile で用意している。手元では OS のものが使われるので、どちらかを外しても手元では問題が出ず、本番でだけおかしくなる。
   - CA 証明書：ビルド用イメージ（golang の alpine 版）の `/etc/ssl/certs/ca-certificates.crt` を、実行イメージの同じ場所にコピーしている。外すと HTTPS 通信がすべて証明書の検証エラーで失敗する。ビルドのたびに最新のビルド用イメージから取り込まれるので、手動で更新する必要はない。
   - タイムゾーン情報：`go build -tags timetzdata` でバイナリに埋め込んでいる。外すと `TZ=Asia/Tokyo` が効かず、ローカル時刻（ログの時刻など）が UTC になる。通知文の時刻は `usecase` で日本時間に変換しているので影響しない。

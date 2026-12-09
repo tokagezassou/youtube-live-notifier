@@ -38,6 +38,7 @@
   - `go vet ./...`
   - `go test ./...`
   - 依存ライブラリや Go のバージョンを変えたときは `go tool govulncheck ./...` も実行する。
+  - `Dockerfile` や `.dockerignore` を変えたときは、Cloud Build と同じ旧方式のビルダーでもビルドできることを `DOCKER_BUILDKIT=0 docker build .` で確かめる（理由は [docs/design.md](docs/design.md) の「ビルドと実行環境」を参照）。
 - テストでは、本番や手元で使っているデータ・DB ファイル、普段使っている鍵や認証情報を使わない。
 - テストから本物の Discord Webhook・YouTube API・Firestore にアクセスしない。Discord に送ると実際のサーバーに通知が届いてしまう。HTTP は `net/http/httptest` などで置き換える。
 
@@ -74,6 +75,7 @@
 - 秘密鍵・API キー・`.env`・DB ファイル・credentialファイルなどの秘密情報は、読まない・コミットしない・ログに出さない。
   - このリポジトリでは、ルートにある `.env` と JSON ファイル（Firestore 用のサービスアカウント鍵）が該当する。`.env.sample` は値の入っていないひな形なので読んでよい。
   - YouTube API キーと Discord Webhook URL（URL そのものが認証情報）も秘密情報として扱う。
+- 秘密情報のファイルを増やすとき（新しい鍵ファイル、別の `.env` など）は、`.gitignore` と `.dockerignore` の両方に追加する。理由は [docs/design.md](docs/design.md) の「ビルドと実行環境」を参照。
 - YouTube API キーは、公式クライアントを使っていても、通信エラーのときにエラーメッセージ（リクエスト URL）に入る。`youtube` パッケージから YouTube Data API のエラーを返すときは、必ず [youtube/youtube.go](youtube/youtube.go) の `wrapErr` を通す。理由は [docs/design.md](docs/design.md) の「YouTube API キーの扱い」を参照。
 - Discord Webhook URL をログやエラーに出すときは、[discord/discord.go](discord/discord.go) の `maskWebhookURL` のように伏せる。
 - コード中に秘密情報をハードコードしない。
