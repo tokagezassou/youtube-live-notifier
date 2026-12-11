@@ -15,12 +15,15 @@ import (
 
 type WebhookClient struct {
 	webhookURL string
-	http       *http.Client
+	// roleID は、通知の先頭でメンションする Discord ロールの ID。
+	roleID string
+	http   *http.Client
 }
 
-func NewWebhookClient(rawURL string) *WebhookClient {
+func NewWebhookClient(rawURL string, roleID string) *WebhookClient {
 	return &WebhookClient{
 		webhookURL: strings.TrimSpace(rawURL),
+		roleID:     strings.TrimSpace(roleID),
 		http:       &http.Client{Timeout: 10 * time.Second},
 	}
 }
@@ -42,12 +45,14 @@ type webhookMessage struct {
 	ChannelID string `json:"channel_id"`
 }
 
-func (c *WebhookClient) SendMessage(message string, roleID string) error {
+// SendMessage は、message の先頭にロールのメンションを付けて送る。
+// メンションは Discord だけのものなので、通知文（message）には入れず、ここで付ける。
+func (c *WebhookClient) SendMessage(message string) error {
 	p := payload{
-		Content: message,
+		Content: fmt.Sprintf("<@&%s>\n", c.roleID) + message,
 		AllowedMentions: allowedMentions{
 			Parse: []string{"everyone", "users"},
-			Roles: []string{roleID},
+			Roles: []string{c.roleID},
 		},
 		Username:  "もあぼっとちゃん",
 		AvatarURL: "https://raw.githubusercontent.com/tokagezassou/youtube-live-notifier/main/assets/bot_icon.jpg",

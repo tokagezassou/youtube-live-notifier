@@ -1,6 +1,6 @@
 # 概要
 
-YouTube チャンネルの配信枠を監視し、枠立て・配信開始・配信当日のリマインドを Discord に通知する bot。目的・インフラ構成・運用手順は [README.md](../README.md)、設計は [design.md](design.md) に書いている。
+YouTube チャンネルの配信枠を監視し、枠立て・配信開始・配信当日のリマインドを Discord と Nostr に通知する bot。目的・インフラ構成・運用手順は [README.md](../README.md)、設計は [design.md](design.md) に書いている。
 
 ## ドキュメント一覧
 
@@ -8,54 +8,17 @@ YouTube チャンネルの配信枠を監視し、枠立て・配信開始・配
 |---|---|
 | [README.md](../README.md) | 目的、インフラ構成、実行スケジュールと API 利用枠、環境変数、デプロイ手順、保守 |
 | [docs/overview.md](overview.md) | このファイル。ドキュメント一覧、未決事項、TODO（追加したい機能） |
-| [docs/design.md](design.md) | package 構成と依存ルール、処理の流れ（通知の判定）、Firestore のデータ、通知、YouTube API キーの扱い、ビルドと実行環境 |
+| [docs/design.md](design.md) | package 構成と依存ルール、処理の流れ（通知の判定）、Firestore のデータ、通知（Discord・Nostr、Nostr のライブラリの選定と移行の条件）、YouTube API キーと Nostr の秘密鍵の扱い、ビルドと実行環境 |
 | [CLAUDE.md](../CLAUDE.md) | Claude Code 向けの作業ルール |
 
 ## 未決事項
 
 - **`repository/inmemory.go` の扱い**：今は使われていない（`main.go` と `usecase` での参照はコメントアウトされている）。メソッドも `FirestoreDB` とそろっておらず、そのままでは差し替えられない。削除するか、テスト用に作り直すかは決まっていない。
-- **テストの導入**：テストがあるのは `youtube` パッケージと、`usecase` の外部に依存しない判定（開始チェックの監視時間帯、監視を終える時刻、予定時刻を更新するか、リマインドの候補と送るかどうか）と通知文の日時の書き方だけ。`usecase` は `youtube`・`discord`・`repository` の具象型に直接依存しているため、新着の判定や通知を送るかどうかまで単体テストするには interface を挟むなど構成の変更が必要になる。`repository` の `Create`・`StopNotify`・`MarkReminded`（通知の重複を防ぐ書き込み）も、Firestore のエミュレーターが要るためテストコードはない（`Create`・`StopNotify` は手元でエミュレーターを使って動作確認はした。`MarkReminded` はまだ）。
+- **テストの導入**：テストがあるのは `youtube`・`discord`・`nostr`・`config` パッケージと、`usecase` の外部に依存しない判定（開始チェックの監視時間帯、監視を終える時刻、予定時刻を更新するか、リマインドの候補と送るかどうか）と通知文の書き方だけ。`usecase` は `youtube`・`discord`・`nostr`・`repository` の具象型に直接依存しているため、新着の判定や通知を送るかどうかまで単体テストするには interface を挟むなど構成の変更が必要になる。`repository` の `Create`・`StopNotify`・`MarkReminded`（通知の重複を防ぐ書き込み）も、Firestore のエミュレーターが要るためテストコードはない（`Create`・`StopNotify` は手元でエミュレーターを使って動作確認はした。`MarkReminded` はまだ）。
 - **配信ではない動画の videos.list 呼び出し**：新着チェックでは、配信ではない動画（通常の動画など）を Firestore に保存しない。そのため RSS にそうした動画があると、毎分の新着チェックのたびに videos.list の候補になる（1 回 1 ユニットなので、毎分呼ばれても 1 日 1,440 ユニット）。意図した動作かどうか確認したい。`processNewStreams` の `isStream` は、手前で配信以外を除外しているため常に `true` になっており、以前は配信以外も保存していた可能性がある。
 
 ## TODO（追加したい機能）
 
 まだ実装していない。設計で決まったことは各項目の「決まったこと」に書き、実装したら [design.md](design.md) と [README.md](../README.md) に反映して、ここからは消す。
 
-### Nostr への投稿
-
-Discord に送っている通知（枠立て通知・配信開始通知・リマインド通知）を Nostr にも投稿する。
-
-決まったこと：
-
-- **ライブラリ**：`github.com/nbd-wtf/go-nostr` を使う。Nostr への投稿には、イベントへの署名（secp256k1 の Schnorr 署名）と、リレーへの WebSocket 接続が必要で、Discord のように `net/http` だけでは送れない。このライブラリを選んだ理由は次のとおり。
-  - 使うのは NIP-01 の基本部分（kind 1 のイベントを作り、署名して、リレーに送る）だけで、この部分の仕様は安定している。
-  - バージョンタグがあり、`go.mod` で固定できる。
-  - pure Go なので、`CGO_ENABLED=0` と `scratch` の実行イメージのまま動く。
-  - 自前で実装すると、イベント ID の計算に使う JSON の形式（Go の `json.Marshal` は `<` `>` `&` をエスケープしてしまう、など）で間違えやすい。
-- **後継ライブラリへの移行**：このライブラリはメンテナンスモードで、新しいプロジェクトには後継の `fiatjaf.com/nostr` が勧められている。ただし後継は `@master` を指定して使う案内で、安定版を固定して使う前提になっていないため、今は移らない。次のどれかが起きたら移行を考える。
-  1. このライブラリ自体のコードに脆弱性が見つかり、修正されないとき（依存先のライブラリの脆弱性なら、こちらの `go.mod` でそのライブラリのバージョンを上げれば対応できる）。
-  2. 新しい Go のバージョンや依存ライブラリと組み合わせて動かなくなったとき。リポジトリがアーカイブされたときも含む。
-  3. 後継で安定版（バージョンタグ）が出たとき。急がないが、ほかの作業のついでに移るのに向いている。
-  4. このライブラリにない機能が必要になったとき（DM など、新しい NIP を使いたくなった、など）。
-- **package**：Nostr との通信は新しい `nostr` package（`nostr/nostr.go`）に閉じ込める。名前は `youtube`・`discord` と同じく送り先のサービス名にそろえる。
-  - ライブラリの package 名も `nostr` で、別名なしでもコンパイルはできるが、自分の型と見分けにくい。そのため `nostr` package の中では、ライブラリを `gonostr` という別名で import する。`usecase` と `main.go` はこちらの `nostr` だけを import する。
-  - 形は `discord` にそろえる。型は `nostr.Client`。`nostr.NewClient(秘密鍵, リレーの一覧)` で作り、nsec の形式が不正ならエラーを返して、`main.go` で起動を止める。送信は `Post(message string) error`（メンションがないので `roleID` は受け取らない）。
-  - ライブラリの送信には `context` が要るが、`discord` と同じく呼び出し側からは受け取らず、`Post` の中でタイムアウト付きの `context` を作る。
-  - リレーごとの成功・失敗のログは `nostr` package の中で出す。
-- **依存の向き**：`main.go` と `usecase` が `nostr` に依存する。`nostr` はリポジトリ内のほかの package に依存しない。依存ルールに「`github.com/nbd-wtf/go-nostr` に依存するのは `nostr` だけにする」を足す。
-  - そのため、nsec を秘密鍵に変換する処理（NIP-19）を使う中身のチェックは `config` ではなく `nostr` の `NewClient` で行う。`config` は値が空かどうかだけを見る。
-- **`usecase` からの呼び方**：`usecase` が `discordClient` と並べて `nostrClient`（具象型 `*nostr.Client`）を持ち、それぞれに送る。通知先をまとめる interface は挟まない。挟むかどうかは、未決事項の「テストの導入」で一緒に決める。
-  - 送り先ごとに独立させ、一方への送信に失敗しても、もう一方には送る。どちらも Firestore への書き込みに成功してから送るので、通知の重複を防ぐ今の仕組みはそのまま使える。
-- **Nostr への投稿は任意にする**：Nostr の投稿は誰でも読める公開の投稿で、削除リクエスト（NIP-09）を送ってもすべてのリレーが消すとは限らない。手元での動作確認のたびに公開の投稿が出ないよう、秘密鍵の環境変数が空なら Nostr には送らない（起動時にその旨をログに出す）。このとき `nostrClient` は `nil` にし、`usecase` は `nil` なら送らない。
-- **秘密鍵**：環境変数 `NOSTR_SECRET_KEY` に nsec 形式で持つ。Secret Manager のシークレット名も同じ `NOSTR_SECRET_KEY` にする（ほかの環境変数と同じく、シークレット名を環境変数名にそろえる）。空なら Nostr には送らない（上の「Nostr への投稿は任意にする」）。秘密情報なので、ログやエラーに出さない。
-- **投稿先のリレー**：環境変数 `NOSTR_RELAYS` に、カンマ区切りの `wss://` の URL で持つ。これも Secret Manager に置く。送り先は公開リレーと、身内向けのリレー。
-  - Nostr クライアントで設定したリレーの一覧（NIP-65）は読みに行かない。起動時の読み込み自体がリレーに依存して失敗しうるため。
-  - `NOSTR_SECRET_KEY` があるのに `NOSTR_RELAYS` が空のとき、または `wss://` 以外の URL があるときは、`config` が起動時にエラーにする。
-  - リレーの URL はログに出してよい。
-  - 身内向けのリレーは、公開鍵のホワイトリストで書き込みを制限している。bot の公開鍵は登録済みで、投稿できる状態。ホワイトリストのリレーには、送られたイベントの公開鍵で判定するものと、書き込みの前に認証（NIP-42）を求めるものがあるため、リレーから認証を求められたら（`auth-required` で拒否されたら）、認証してから 1 回だけ送り直す。
-- **通知文**：Discord と Nostr で同じ文面を送る。Discord のロールのメンション（`<@&ロールID>`）は Nostr には要らないので、`discord` に移す。
-  - `discord` は `NewWebhookClient(Webhook URL, ロール ID)` でロール ID を受け取り、`SendMessage(message)` の中で文面の先頭にメンションを付ける。`allowed_mentions` もここで組み立てているので、メンションに関することを `discord` にまとめる。
-  - `usecase` は通知文からメンションを外し、`roleID` を持たない。1 回組み立てた文面を Discord と Nostr の両方に渡す。
-  - メンションが付くかのテストは、`usecase` から `discord`（`net/http/httptest` で送信内容を受ける）に移す。
-- **失敗したとき**：Discord と同じく再送しない。Firestore の状態を先に書き換えているので、次の周期でも送られず、失敗した通知は取りこぼす（[design.md の「通知の重複を防ぐ仕組み」](design.md#通知の重複を防ぐ仕組み)）。
-  - すべてのリレーへの送信に失敗したときに `Post` がエラーを返す。一部のリレーだけ失敗したときは、そのリレーには届かないまま、ログに残すだけにする。
+今はない。

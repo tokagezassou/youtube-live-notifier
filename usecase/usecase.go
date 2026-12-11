@@ -8,6 +8,7 @@ import (
 
 	"github.com/tokagezassou/youtube-live-notifier/discord"
 	"github.com/tokagezassou/youtube-live-notifier/model"
+	"github.com/tokagezassou/youtube-live-notifier/nostr"
 	"github.com/tokagezassou/youtube-live-notifier/repository"
 	"github.com/tokagezassou/youtube-live-notifier/youtube"
 )
@@ -27,22 +28,49 @@ type NotifierUsecase struct {
 	// db            *repository.MemoryDB
 	db            *repository.FirestoreDB
 	discordClient *discord.WebhookClient
-	roleID        string
+	// nostrClient は nil のことがある。nil なら Nostr には送らない（NOSTR_SECRET_KEY が空のとき）。
+	nostrClient *nostr.Client
 }
 
+// NewNotifierUsecase は、usecase を作る。nc が nil なら Nostr には送らない。
 func NewNotifierUsecase(
 	yt *youtube.Client,
 	// db *repository.MemoryDB,
 	db *repository.FirestoreDB,
 	dc *discord.WebhookClient,
-	roleID string,
+	nc *nostr.Client,
 ) *NotifierUsecase {
 	return &NotifierUsecase{
 		youtubeClient: yt,
 		db:            db,
 		discordClient: dc,
-		roleID:        roleID,
+		nostrClient:   nc,
 	}
+}
+
+// notify は、通知文 message を Discord と Nostr（nostrClient が nil でなければ）に送る。
+// 送り先ごとに独立して送り、一方に送れなくても、もう一方には送る。送れなくても再送しない。
+// kind（「枠立て通知」など）と detail（「ID: xxx」など）はログに使う。どれか 1 つの送り先に送れたら true を返す。
+func (u *NotifierUsecase) notify(kind, detail, message string) bool {
+	sent := false
+
+	if err := u.discordClient.SendMessage(message); err != nil {
+		log.Printf("%sエラー (Discord, %s): %v", kind, detail, err)
+	} else {
+		log.Printf("%sを送信 (Discord, %s)", kind, detail)
+		sent = true
+	}
+
+	if u.nostrClient != nil {
+		if err := u.nostrClient.Post(message); err != nil {
+			log.Printf("%sエラー (Nostr, %s): %v", kind, detail, err)
+		} else {
+			log.Printf("%sを送信 (Nostr, %s)", kind, detail)
+			sent = true
+		}
+	}
+
+	return sent
 }
 
 func (u *NotifierUsecase) CheckAndNotify() (string, error) {
@@ -143,12 +171,9 @@ func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, err
 		}
 
 		if info.Status == model.StatusUpcoming {
-			message := u.newStreamMessage(info, time.Now())
-			if err := u.discordClient.SendMessage(message, u.roleID); err != nil {
-				log.Printf("枠立て通知エラー (ID: %s): %v", info.ID, err)
-			} else {
-				log.Printf("枠立て通知を送信 (ID: %s, 予定: %s)", info.ID, info.ScheduledStartTime)
-			}
+			u.notify("枠立て通知",
+				fmt.Sprintf("ID: %s, 予定: %s", info.ID, info.ScheduledStartTime),
+				newStreamMessage(info, time.Now()))
 		}
 	}
 
@@ -195,9 +220,11 @@ func scheduledTimeText(t, now time.Time) string {
 	return dateStr + "の" + clockText(t)
 }
 
-func (u *NotifierUsecase) newStreamMessage(l model.LiveInfo, now time.Time) string {
-	message := fmt.Sprintf("<@&%s>\n", u.roleID)
-	message += scheduledTimeText(l.ScheduledStartTime, now) + "から配信予定の枠立てました！高評価よろしくもーあちっ！\n"
+// 通知文は Discord と Nostr で同じものを送る。Discord のロールのメンションは discord パッケージで付けるので、ここでは入れない。
+
+// newStreamMessage は、枠立て通知の文面を組み立てる。
+func newStreamMessage(l model.LiveInfo, now time.Time) string {
+	message := scheduledTimeText(l.ScheduledStartTime, now) + "から配信予定の枠立てました！高評価よろしくもーあちっ！\n"
 	message += l.URL
 
 	return message
@@ -206,19 +233,18 @@ func (u *NotifierUsecase) newStreamMessage(l model.LiveInfo, now time.Time) stri
 // remindMessage は、配信当日のリマインド通知の文面を組み立てる。
 // l.ScheduledStartTime には、送る直前に videos.list で取り直した配信予定時刻が入っている。
 // 送るのは今日の配信だけなので、時刻には日付を付けない（clockText。「20時」「20:30」）。
-func (u *NotifierUsecase) remindMessage(l model.LiveInfo) string {
+func remindMessage(l model.LiveInfo) string {
 	timeStr := clockText(l.ScheduledStartTime)
 
-	message := fmt.Sprintf("<@&%s>\n", u.roleID)
-	message += "こんもあ！\n今日も" + timeStr + "から配信やります！\nかまってかまって(^O^)\n"
+	message := "こんもあ！\n今日も" + timeStr + "から配信やります！\nかまってかまって(^O^)\n"
 	message += l.URL
 
 	return message
 }
 
-func (u *NotifierUsecase) startedMessage(doc repository.StreamDocument) string {
-	message := fmt.Sprintf("<@&%s>\n", u.roleID)
-	message += "配信開始しました！今日も「ただいまもあち」待っとるけーん💖\n"
+// startedMessage は、配信開始通知の文面を組み立てる。
+func startedMessage(doc repository.StreamDocument) string {
+	message := "配信開始しました！今日も「ただいまもあち」待っとるけーん💖\n"
 	message += doc.URL
 	return message
 }
@@ -278,11 +304,7 @@ func (u *NotifierUsecase) applyStatus(doc repository.StreamDocument, status stri
 			return false
 		}
 
-		if err := u.discordClient.SendMessage(u.startedMessage(doc), u.roleID); err != nil {
-			log.Printf("Discord通知エラー (ID: %s): %v", doc.ID, err)
-		} else {
-			log.Printf("開始通知を送信 (ID: %s)", doc.ID)
-		}
+		u.notify("開始通知", "ID: "+doc.ID, startedMessage(doc))
 		return true
 	}
 	return false
@@ -460,10 +482,9 @@ func (u *NotifierUsecase) RemindTodayStreams() (string, error) {
 			Status:             apiInfo.Status,
 			ScheduledStartTime: apiInfo.ScheduledStartTime,
 		}
-		if err := u.discordClient.SendMessage(u.remindMessage(info), u.roleID); err != nil {
-			log.Printf("リマインド通知エラー (ID: %s): %v", id, err)
-		} else {
-			log.Printf("リマインド通知を送信 (ID: %s, 予定: %s)", id, info.ScheduledStartTime)
+		if u.notify("リマインド通知",
+			fmt.Sprintf("ID: %s, 予定: %s", id, info.ScheduledStartTime),
+			remindMessage(info)) {
 			sentCount++
 		}
 	}

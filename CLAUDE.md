@@ -7,6 +7,7 @@
 - 言語は Go を使用する（バージョンは `go.mod` を参照）。
 - YouTube Data API（videos.list / search.list）は公式クライアント `google.golang.org/api/youtube/v3` を、Firestore の操作は `cloud.google.com/go/firestore` を積極的に使い、自前実装は最小限にする。
 - HTTP サーバー、YouTube RSS の取得、Discord Webhook への送信は、標準ライブラリの `net/http` で行う。RSS には公式クライアントがなく、Webhook は POST を 1 回送るだけなので、Discord 用のライブラリは使わない。
+- Nostr への投稿は `github.com/nbd-wtf/go-nostr` を使う。ただし `Relay` 型は使わない（理由と、後継ライブラリへの移行の条件は [docs/design.md](docs/design.md) の「Nostr」を参照）。
 - Cloud Run 上でコンテナとして動かす。実行イメージが `scratch` であることによる注意点は [docs/design.md](docs/design.md) の「ビルドと実行環境」を参照。
 
 ## ドキュメント
@@ -25,14 +26,15 @@
 - ディレクトリ・package 構成と依存の向きは [docs/design.md](docs/design.md) の「package 構成と依存の向き」に従う。特に次の点を守る。
   - Firestore（`cloud.google.com/go/firestore`）に依存するのは `repository` だけにする。
   - YouTube Data API の公式クライアント（`google.golang.org/api/youtube/v3`）に依存するのは `youtube` だけにする。
-  - YouTube・Discord との通信は `youtube`・`discord` に閉じ込め、`usecase` から直接呼ばない。
-  - `usecase` は `net/http`・`cloud.google.com/go/firestore`・`google.golang.org/api/youtube/v3` を直接 import しない。
+  - Nostr のライブラリ（`github.com/nbd-wtf/go-nostr`）に依存するのは `nostr` だけにする。
+  - YouTube・Discord・Nostr との通信は `youtube`・`discord`・`nostr` に閉じ込め、`usecase` から直接呼ばない。
+  - `usecase` は `net/http`・`cloud.google.com/go/firestore`・`google.golang.org/api/youtube/v3`・`github.com/nbd-wtf/go-nostr` を直接 import しない。
   - 環境変数を読むのは `main.go` と `config` だけにする。
 - 構成を新しく決めるとき、または変える必要があると判断したときは、実装する前にユーザーに相談する。
 
 ## テスト
 
-- 保守したい動作（例：`usecase` の新着・配信開始の判定と監視時間帯、通知文の日時の書き方、`config` の環境変数の検証、`youtube` のエラーに API キーが入らないこと）を実装・変更するときは、テストコードも書く。
+- 保守したい動作（例：`usecase` の新着・配信開始の判定と監視時間帯、通知文の日時の書き方、`config` の環境変数の検証、`youtube` のエラーに API キーが入らないこと、`nostr` のエラーに秘密鍵が入らないこと、`discord` のメンションの付け方）を実装・変更するときは、テストコードも書く。
 - 今の `usecase` は具象型に直接依存していてテストしにくい。テストのために interface を挟むなど構成を変える場合は、先にユーザーに相談する（[docs/overview.md](docs/overview.md) の「未決事項」を参照）。
 - 実装を変更したら、次を実行し、すべて通ることを確認する。
   - `go vet ./...`
@@ -40,7 +42,8 @@
   - 依存ライブラリや Go のバージョンを変えたときは `go tool govulncheck ./...` も実行する。
   - `Dockerfile` や `.dockerignore` を変えたときは、Cloud Build と同じ旧方式のビルダーでもビルドできることを `DOCKER_BUILDKIT=0 docker build .` で確かめる（理由は [docs/design.md](docs/design.md) の「ビルドと実行環境」を参照）。
 - テストでは、本番や手元で使っているデータ・DB ファイル、普段使っている鍵や認証情報を使わない。
-- テストから本物の Discord Webhook・YouTube API・Firestore にアクセスしない。Discord に送ると実際のサーバーに通知が届いてしまう。HTTP は `net/http/httptest` などで置き換える。
+- テストから本物の Discord Webhook・YouTube API・Firestore・Nostr のリレーにアクセスしない。Discord に送ると実際のサーバーに通知が届いてしまう。Nostr に送ると誰でも読める公開の投稿になり、消せるとは限らない。HTTP は `net/http/httptest` などで、Nostr のリレーは [nostr/nostr_test.go](nostr/nostr_test.go) の `fakeRelay` のようなテスト用のリレーで置き換える。
+- Nostr の鍵は、テストの中で `GeneratePrivateKey` で作ったものを使う。投稿用アカウントの鍵は使わない。
 
 ## 実装後の報告
 
@@ -74,8 +77,9 @@
 
 - 秘密鍵・API キー・`.env`・DB ファイル・credentialファイルなどの秘密情報は、読まない・コミットしない・ログに出さない。
   - このリポジトリでは、ルートにある `.env` と JSON ファイル（Firestore 用のサービスアカウント鍵）が該当する。`.env.sample` は値の入っていないひな形なので読んでよい。
-  - YouTube API キーと Discord Webhook URL（URL そのものが認証情報）も秘密情報として扱う。
+  - YouTube API キーと Discord Webhook URL（URL そのものが認証情報）、Nostr の秘密鍵（nsec）も秘密情報として扱う。Nostr のリレーの URL と公開鍵（npub）は秘密情報ではないので、ログに出してよい。
 - 秘密情報のファイルを増やすとき（新しい鍵ファイル、別の `.env` など）は、`.gitignore` と `.dockerignore` の両方に追加する。理由は [docs/design.md](docs/design.md) の「ビルドと実行環境」を参照。
 - YouTube API キーは、公式クライアントを使っていても、通信エラーのときにエラーメッセージ（リクエスト URL）に入る。`youtube` パッケージから YouTube Data API のエラーを返すときは、必ず [youtube/youtube.go](youtube/youtube.go) の `wrapErr` を通す。理由は [docs/design.md](docs/design.md) の「YouTube API キーの扱い」を参照。
 - Discord Webhook URL をログやエラーに出すときは、[discord/discord.go](discord/discord.go) の `maskWebhookURL` のように伏せる。
+- go-nostr の署名（`Event.Sign`）や nsec の変換（`nip19.Decode`）のエラーには、秘密鍵（の一部）が入ることがある。`nostr` パッケージでは、これらのエラーを包まずに中身を捨てる。理由は [docs/design.md](docs/design.md) の「Nostr の秘密鍵の扱い」を参照。
 - コード中に秘密情報をハードコードしない。

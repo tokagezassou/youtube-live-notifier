@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -12,6 +13,11 @@ type Config struct {
 	YouTubeAPIKey     string
 	DiscordWebhookURL string
 	DiscordRoleID     string
+	// NostrSecretKey は、Nostr に投稿するアカウントの秘密鍵（nsec 形式）。空なら Nostr には投稿しない。
+	// 中身（nsec として正しいか）は nostr パッケージで確かめる。
+	NostrSecretKey string
+	// NostrRelays は、Nostr の投稿先のリレーの URL（wss://）。
+	NostrRelays []string
 }
 
 func getEnv(key string) (string, error) {
@@ -54,10 +60,43 @@ func Load() (*Config, error) {
 		)
 	}
 
+	// Nostr への投稿は任意。NOSTR_SECRET_KEY が空なら投稿しない。
+	nostrSecretKey := strings.TrimSpace(os.Getenv("NOSTR_SECRET_KEY"))
+	nostrRelays, err := parseRelays(os.Getenv("NOSTR_RELAYS"))
+	if err != nil {
+		return nil, err
+	}
+	if nostrSecretKey != "" && len(nostrRelays) == 0 {
+		return nil, errors.New("NOSTR_SECRET_KEY を設定したときは、NOSTR_RELAYS に投稿先のリレーを設定する必要があります")
+	}
+
 	return &Config{
 		YouTubeChannelID:  channelID,
 		YouTubeAPIKey:     apiKey,
 		DiscordWebhookURL: webhookURL,
 		DiscordRoleID:     roleID,
+		NostrSecretKey:    nostrSecretKey,
+		NostrRelays:       nostrRelays,
 	}, nil
+}
+
+// parseRelays は、カンマ区切りのリレーの URL（NOSTR_RELAYS）を分ける。前後の空白と、空の項目は除く。
+// wss:// で始まり、ホストがある URL だけを受け付ける。リレーの URL は秘密情報ではないので、エラーに入れてよい。
+func parseRelays(raw string) ([]string, error) {
+	var relays []string
+	for _, r := range strings.Split(raw, ",") {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		u, err := url.Parse(r)
+		if err != nil {
+			return nil, fmt.Errorf("NOSTR_RELAYS の URL が不正です: %w", err)
+		}
+		if u.Scheme != "wss" || u.Host == "" {
+			return nil, fmt.Errorf("NOSTR_RELAYS の URL は wss://... の形式である必要があります (%q)", r)
+		}
+		relays = append(relays, r)
+	}
+	return relays, nil
 }

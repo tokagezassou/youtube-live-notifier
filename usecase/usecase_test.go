@@ -230,11 +230,11 @@ func TestRemindScheduled(t *testing.T) {
 	}
 }
 
-// TestMessagesContainTimeAndURL は、通知文にロールのメンション、配信予定時刻、URL が入ることを確かめる。
-// あわせて、時刻の前後の文字が重なっていない（「今日の今日の」「20時時」「20:30時」など）ことを確かめる。
+// TestMessagesContainTimeAndURL は、通知文に配信予定時刻と URL が入ることを確かめる。
+// あわせて、時刻の前後の文字が重なっていない（「今日の今日の」「20時時」「20:30時」など）ことと、
+// Discord のロールのメンション（discord パッケージで付ける。Nostr には要らない）が入っていないことを確かめる。
 // 文面そのものは変えることがあるので確かめない。
 func TestMessagesContainTimeAndURL(t *testing.T) {
-	u := &NotifierUsecase{roleID: "123"}
 	url := "https://www.youtube.com/watch?v=abc"
 	at := func(hour, min int) model.LiveInfo {
 		return model.LiveInfo{
@@ -251,21 +251,25 @@ func TestMessagesContainTimeAndURL(t *testing.T) {
 		notWant []string
 	}{
 		{
-			"枠立て通知（ちょうどの時）", u.newStreamMessage(at(20, 0), testNow),
-			[]string{"<@&123>", "今日の20時", url}, []string{"20時時"},
+			"枠立て通知（ちょうどの時）", newStreamMessage(at(20, 0), testNow),
+			[]string{"今日の20時", url}, []string{"<@&", "20時時"},
 		},
 		{
-			"枠立て通知（分あり）", u.newStreamMessage(at(20, 30), testNow),
-			[]string{"<@&123>", "今日の20:30", url}, []string{"20:30時"},
+			"枠立て通知（分あり）", newStreamMessage(at(20, 30), testNow),
+			[]string{"今日の20:30", url}, []string{"<@&", "20:30時"},
 		},
 		{
 			// リマインドは今日の配信だけに送るので、日付（「今日の」）を付けない。
-			"リマインド通知（ちょうどの時）", u.remindMessage(at(20, 0)),
-			[]string{"<@&123>", "20時", url}, []string{"今日の", "20時時"},
+			"リマインド通知（ちょうどの時）", remindMessage(at(20, 0)),
+			[]string{"20時", url}, []string{"<@&", "今日の", "20時時"},
 		},
 		{
-			"リマインド通知（分あり）", u.remindMessage(at(20, 30)),
-			[]string{"<@&123>", "20:30", url}, []string{"今日の", "20:30時"},
+			"リマインド通知（分あり）", remindMessage(at(20, 30)),
+			[]string{"20:30", url}, []string{"<@&", "今日の", "20:30時"},
+		},
+		{
+			"開始通知", startedMessage(repository.StreamDocument{ID: "abc", URL: url}),
+			[]string{url}, []string{"<@&"},
 		},
 	}
 	for _, tt := range tests {

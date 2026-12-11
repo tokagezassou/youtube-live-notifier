@@ -1,25 +1,26 @@
 # 設計
 
-package の構成、通知を判定する処理の流れ、Firestore のデータ、通知、YouTube API キーの扱い、ビルドと実行環境について書く。インフラ構成・実行スケジュール・API 利用枠の計算は [README.md](../README.md) を参照。
+package の構成、通知を判定する処理の流れ、Firestore のデータ、通知（Discord・Nostr）、YouTube API キーと Nostr の秘密鍵の扱い、ビルドと実行環境について書く。インフラ構成・実行スケジュール・API 利用枠の計算は [README.md](../README.md) を参照。
 
 ## package 構成と依存の向き
 
 ```
-main.go ──▶ config, handler, usecase, youtube, discord, repository
+main.go ──▶ config, handler, usecase, youtube, discord, nostr, repository
 handler ──▶ usecase
-usecase ──▶ youtube, discord, repository, model
+usecase ──▶ youtube, discord, nostr, repository, model
 youtube ──▶ model
-config, discord, repository, model ──▶ （リポジトリ内のほかの package には依存しない）
+config, discord, nostr, repository, model ──▶ （リポジトリ内のほかの package には依存しない）
 ```
 
 | package | 責務 | 主な外部依存 |
 |---|---|---|
 | `main.go` | 設定の読み込み、各クライアントの生成と組み立て、HTTP のルーティング、サーバーの起動 | godotenv |
-| `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か） | 標準ライブラリのみ |
+| `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か、Nostr のリレーの URL が `wss://...` か） | 標準ライブラリのみ |
 | `handler` | HTTP リクエストを受けて usecase を呼び、結果を HTTP レスポンスにする | net/http |
-| `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定、配信予定時刻を更新する判定、リマインドする判定）と通知文の組み立て | なし |
+| `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定、配信予定時刻を更新する判定、リマインドする判定）、通知文の組み立て、Discord と Nostr への送り分け | なし |
 | `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http（RSS）、google.golang.org/api/youtube/v3（Data API） |
-| `discord` | Discord Webhook への送信 | net/http |
+| `discord` | Discord Webhook への送信（ロールのメンションを付ける） | net/http |
+| `nostr` | Nostr のリレーへの投稿（署名、複数のリレーへの送信、リレーに求められたときの認証） | github.com/nbd-wtf/go-nostr |
 | `repository` | Firestore への保存・取得・更新 | cloud.google.com/go/firestore、google.golang.org/grpc（Firestore のエラーの種類の判定） |
 | `model` | package 間で受け渡すデータ型（`LiveInfo`）と配信状態の定数 | なし |
 
@@ -27,8 +28,9 @@ config, discord, repository, model ──▶ （リポジトリ内のほかの p
 
 - Firestore（cloud.google.com/go/firestore）に依存するのは `repository` だけにする。DB を差し替えても影響を `repository` の中に収めるため。
 - YouTube Data API の公式クライアント（google.golang.org/api/youtube/v3）に依存するのは `youtube` だけにする。
-- YouTube・Discord との通信は `youtube`・`discord` に閉じ込める。`usecase` から直接 HTTP を呼ばない。
-- `usecase` は net/http・cloud.google.com/go/firestore・google.golang.org/api/youtube/v3 を直接 import しない。HTTP の受け付けは `handler`、DB の操作は `repository`、外部 API の呼び出しは `youtube`・`discord` に置く。
+- Nostr のライブラリ（github.com/nbd-wtf/go-nostr）に依存するのは `nostr` だけにする。そのため、nsec の中身のチェック（ライブラリの NIP-19 の変換を使う）は `config` ではなく `nostr` の `NewClient` で行い、`config` は値が空かどうかだけを見る。
+- YouTube・Discord・Nostr との通信は `youtube`・`discord`・`nostr` に閉じ込める。`usecase` から直接 HTTP や WebSocket を使わない。
+- `usecase` は net/http・cloud.google.com/go/firestore・google.golang.org/api/youtube/v3・github.com/nbd-wtf/go-nostr を直接 import しない。HTTP の受け付けは `handler`、DB の操作は `repository`、外部 API の呼び出しは `youtube`・`discord`・`nostr` に置く。
 - `model` はリポジトリ内のほかの package に依存しない。
 - 環境変数を読むのは `main.go` と `config` だけにする。
 
@@ -95,7 +97,7 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 
 ### 通知の重複を防ぐ仕組み
 
-枠立て通知・開始通知・リマインド通知とも、Firestore への書き込みに成功してから通知を送る。書き込みに失敗したとき（書き込めたのに応答が届かずエラーになったときも含む）は通知を送らない。通知の送信に失敗しても再送はしない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。
+枠立て通知・開始通知・リマインド通知とも、Firestore への書き込みに成功してから通知を送る。書き込みに失敗したとき（書き込めたのに応答が届かずエラーになったときも含む）は通知を送らない。通知の送信に失敗しても再送はしない。Firestore の状態は先に書き換えているので、次の周期でも送られない。同じ通知を 2 回送るよりは、取りこぼしを許す作り。Discord と Nostr のどちらにも同じ方針を当てはめる。
 
 どの通知も、「Firestore の状態を変えられた処理だけが通知を送る」ようにしている。同じ枠を複数の処理が同時に扱うことがあるため。
 
@@ -132,13 +134,48 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 
 ## 通知
 
-- Discord Webhook で送る。送信者名とアイコンは [discord/discord.go](../discord/discord.go) で指定している。
-- アイコンは GitHub の main ブランチにある [assets/bot_icon.jpg](../assets/bot_icon.jpg) を raw URL で参照している。このファイルを移動・削除すると、通知のアイコンが表示されなくなる。
-- 通知の先頭で `DISCORD_ROLE_ID` のロールをメンションする。
+- 通知は Discord と Nostr に送る。Nostr への投稿は任意で、`NOSTR_SECRET_KEY` が空なら送らない（下の「Nostr」を参照）。
+- 送るのは [usecase/usecase.go](../usecase/usecase.go) の `notify`。送り先ごとに独立して送り、一方に送れなくても、もう一方には送る。どちらも、上の「通知の重複を防ぐ仕組み」で Firestore への書き込みに成功してから送る。
+- 通知文は Discord と Nostr で同じものを送る。文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。
 - 枠立て通知とリマインド通知の配信予定時刻は日本時間で書く。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
   - 枠立て通知では時刻の前に日付を付ける。当日なら「今日の」、それ以外は「M/D(曜)の」。
   - リマインド通知は当日の配信だけに送るので、日付を付けない。
-- 通知の文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。
+
+### Discord
+
+- Discord Webhook で送る。送信者名とアイコンは [discord/discord.go](../discord/discord.go) で指定している。
+- アイコンは GitHub の main ブランチにある [assets/bot_icon.jpg](../assets/bot_icon.jpg) を raw URL で参照している。このファイルを移動・削除すると、通知のアイコンが表示されなくなる。
+- 通知の先頭で `DISCORD_ROLE_ID` のロールをメンションする。メンションは Discord だけのものなので、`usecase` の通知文には入れず、`discord` の `SendMessage` で付ける。
+
+### Nostr
+
+- 通知文を本文とする投稿（kind 1）を作って署名し、`NOSTR_RELAYS` のリレーすべてに同時に送る。送り先は公開リレーと、身内向けのリレー。
+- 投稿は任意にしている。`NOSTR_SECRET_KEY` が空なら、`main.go` は Nostr のクライアントを作らず（`usecase` には `nil` を渡す）、起動時にその旨をログに出す。Nostr の投稿は誰でも読める公開の投稿で、削除リクエスト（NIP-09）を送ってもすべてのリレーが消すとは限らないため、手元での動作確認のたびに公開の投稿が出ないようにしている。
+- 投稿先のリレーは環境変数 `NOSTR_RELAYS` で固定で持ち、Nostr クライアントで設定したリレーの一覧（NIP-65）は読みに行かない。起動時の読み込み自体がリレーに依存して失敗しうるため。
+- 投稿に使うアカウントの名前・アイコン・自己紹介（kind 0 のプロフィール）は、コードからは投稿しない。Nostr クライアントなどで手動で設定している。アイコンには Discord と同じ [assets/bot_icon.jpg](../assets/bot_icon.jpg) の raw URL を使っている。
+- 一部のリレーに送れなかったときは、ログに残すだけにする。すべてのリレーに送れなかったときだけ、通知の送信の失敗として扱う。どちらの場合も送り直さない。
+- 身内向けのリレーは、公開鍵のホワイトリストで書き込みを制限していて、bot の公開鍵は登録済み。ホワイトリストのリレーには、送られた投稿の公開鍵で判定するものと、書き込みの前に認証（NIP-42）を求めるものがある。どちらでも送れるよう、リレーから認証を求められて拒否されたら（理由が `auth-required:` で始まる）、認証してから 1 回だけ送り直す。
+- 1 つのリレーへの投稿（接続、送信、認証と送り直し）には、10 秒の上限を付けている。投稿は HTTP リクエストを処理している間に終わらせる。Cloud Run はレスポンスを返したあと CPU が絞られ、バックグラウンドの送信が止まることがあるため。
+
+#### ライブラリ
+
+`github.com/nbd-wtf/go-nostr` を使っている。Nostr への投稿には、投稿への署名（secp256k1 の Schnorr 署名）と、リレーへの WebSocket 接続が必要で、Discord のように `net/http` だけでは送れない。このライブラリを選んだ理由は次のとおり。
+
+- 使うのは NIP-01 の基本部分（kind 1 の投稿を作り、署名して、リレーに送る）と NIP-42 の認証だけで、この部分の仕様は安定している。
+- バージョンタグがあり、`go.mod` で固定できる。
+- pure Go なので、`CGO_ENABLED=0` と `scratch` の実行イメージのまま動く。
+- 自前で実装すると、イベント ID の計算に使う JSON の形式（Go の `json.Marshal` は `<` `>` `&` をエスケープしてしまう、など）で間違えやすい。
+
+ライブラリの `Relay`（リレーとの接続を管理する型）は使わない。v0.52.3 の `Relay.Close` には、ライブラリの中の goroutine とのデータ競合があり（`go test -race` で検出される）、まれに nil ポインタの panic でサーバーごと落ちるおそれがあるため。代わりに、接続（`Connection`）、メッセージの組み立てと解析、署名にはライブラリを使い、「送って OK を待つ」「認証を求められたら認証して送り直す」流れは [nostr/nostr.go](../nostr/nostr.go) の `publishTo` で書いている。ライブラリを更新したり後継に移ったりして `Relay` を使うようにするときは、`go test -race ./nostr/` でデータ競合がないことを確かめる。
+
+このライブラリはメンテナンスモードで、新しいプロジェクトには後継の `fiatjaf.com/nostr` が勧められている。ただし後継は `@master` を指定して使う案内で、安定版を固定して使う前提になっていないため、今は移らない。次のどれかが起きたら移行を考える。
+
+1. このライブラリ自体のコードに脆弱性が見つかり、修正されないとき（依存先のライブラリの脆弱性なら、こちらの `go.mod` でそのライブラリのバージョンを上げれば対応できる）。
+2. 新しい Go のバージョンや依存ライブラリと組み合わせて動かなくなったとき。リポジトリがアーカイブされたときも含む。
+3. 後継で安定版（バージョンタグ）が出たとき。急がないが、ほかの作業のついでに移るのに向いている。
+4. このライブラリにない機能が必要になったとき（DM など、新しい NIP を使いたくなった、など）。
+
+移るときに変えるのは `nostr` package の中だけで済む。
 
 ## YouTube API キーの扱い
 
@@ -151,6 +188,16 @@ YouTube Data API は API キーで認証する。エラーはそのままログ�
 - **ライブラリのデバッグログ**：環境変数 `GOOGLE_SDK_GO_LOGGING_LEVEL` を設定したときだけ出る。記録する URL はキーを付ける前のものなので、キーは入らない。
 
 ここに書いたライブラリの動作は google.golang.org/api v0.317.0 で確かめたもの。ライブラリの更新で動作が変わっても気づけるよう、エラーにキーが入らないことを [youtube/youtube_test.go](../youtube/youtube_test.go) の `TestAPIErrorsDoNotContainKey` で確かめている。
+
+## Nostr の秘密鍵の扱い
+
+Nostr の投稿に使うアカウントの秘密鍵（nsec）は、環境変数 `NOSTR_SECRET_KEY` で渡す。秘密鍵が漏れるとアカウントを乗っ取られ、取り消す方法がない（鍵を作り直して別のアカウントにするしかない）ので、ログやエラーに出さないよう、`nostr` パッケージで次のようにしている。
+
+- **署名のエラーを包まない**：go-nostr の `Event.Sign` は、秘密鍵が不正なときのエラーメッセージに秘密鍵を入れる。そのため、`Sign` のエラーは中身を捨て、「署名に失敗しました」とだけ返す。
+- **nsec の変換のエラーを包まない**：nsec を秘密鍵に変換する処理（bech32）のエラーには、渡した値の一部が入ることがある。そのため、`NewClient` は変換のエラーの中身を捨てる。nsec ではなく npub などを設定したときは、その種類（`npub` など。秘密情報ではない）だけをエラーに入れる。
+- **起動時のログには公開鍵（npub）だけを出す**：どのアカウントで投稿するかを確かめられるよう、`main.go` で npub と投稿先のリレーをログに出す。
+
+ここに書いたライブラリの動作は go-nostr v0.52.3 で確かめたもの。エラーに秘密鍵が入らないことを [nostr/nostr_test.go](../nostr/nostr_test.go) の `TestNewClientRejectsInvalidKey`・`TestPostAllFailed` で確かめている。
 
 ## ビルドと実行環境
 

@@ -5,11 +5,13 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/joho/godotenv"
 	"github.com/tokagezassou/youtube-live-notifier/config"
 	"github.com/tokagezassou/youtube-live-notifier/discord"
 	"github.com/tokagezassou/youtube-live-notifier/handler"
+	"github.com/tokagezassou/youtube-live-notifier/nostr"
 	"github.com/tokagezassou/youtube-live-notifier/repository"
 	"github.com/tokagezassou/youtube-live-notifier/usecase"
 	"github.com/tokagezassou/youtube-live-notifier/youtube"
@@ -31,7 +33,20 @@ func main() {
 	if err != nil {
 		log.Fatalf("YouTubeクライアント初期化エラー: %v", err)
 	}
-	discordClient := discord.NewWebhookClient(cfg.DiscordWebhookURL)
+	discordClient := discord.NewWebhookClient(cfg.DiscordWebhookURL, cfg.DiscordRoleID)
+
+	// Nostr への投稿は任意。NOSTR_SECRET_KEY が空なら nostrClient は nil のままにし、Nostr には送らない。
+	var nostrClient *nostr.Client
+	if cfg.NostrSecretKey == "" {
+		log.Println("NOSTR_SECRET_KEY が設定されていないため、Nostr には投稿しません。")
+	} else {
+		nostrClient, err = nostr.NewClient(cfg.NostrSecretKey, cfg.NostrRelays)
+		if err != nil {
+			log.Fatalf("Nostrクライアント初期化エラー: %v", err)
+		}
+		log.Printf("Nostr に投稿します。アカウント: %s / リレー: %s",
+			nostrClient.NPub(), strings.Join(cfg.NostrRelays, ", "))
+	}
 	// memoryDB := repository.NewMemoryDB()
 	credPath := os.Getenv("FIRESTORE_CREDENTIALS_PATH")
 	projectID := os.Getenv("GCP_PROJECT_ID")
@@ -46,7 +61,7 @@ func main() {
 		youtubeClient,
 		firestoreDB,
 		discordClient,
-		cfg.DiscordRoleID,
+		nostrClient,
 	)
 
 	h := handler.NewYouTubeHandler(notifierUsecase)

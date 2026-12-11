@@ -1,6 +1,6 @@
 # youtube-live-notifier
 
-YouTubeの「もあちの配信」チャンネル(https://www.youtube.com/@moa-ch1)の配信枠を監視し、Discordの「おともあちハウス」サーバーの「配信告知」チャンネルに次の3種類を通知する bot。
+YouTubeの「もあちの配信」チャンネル(https://www.youtube.com/@moa-ch1)の配信枠を監視し、Discordの「おともあちハウス」サーバーの「配信告知」チャンネルと Nostr に、次の3種類を通知する bot。
 
 - **枠立て通知**：新しい配信予定枠ができたとき
 - **配信開始通知**：予定枠の配信が始まったとき
@@ -14,7 +14,8 @@ Cloud Scheduler ──(認証付きで定期呼び出し)──▶ Cloud Run
                                                   ├─▶ YouTube RSS（新着動画の取得）
                                                   ├─▶ YouTube Data API（枠の状態確認・配信予定の検索）
                                                   ├─▶ Firestore（検出済みの枠と通知状態の管理）
-                                                  └─▶ Discord Webhook（通知の送信）
+                                                  ├─▶ Discord Webhook（通知の送信）
+                                                  └─▶ Nostr のリレー（通知の投稿。公開リレーと身内向けのリレー）
 ```
 
 | 項目 | 内容 |
@@ -59,6 +60,8 @@ YouTube Data API の利用枠（1日 10,000 ユニット）に収めるため、
 | `YOUTUBE_API_KEY` | YouTube Data API キー |
 | `DISCORD_WEBHOOK_URL` | 通知先の Discord Webhook URL |
 | `DISCORD_ROLE_ID` | 通知でメンションする Discord ロールの ID |
+| `NOSTR_SECRET_KEY` | Nostr に投稿するアカウントの秘密鍵（nsec 形式）。任意で、空なら Nostr には投稿しない（手元での動作確認のときは空にしておく） |
+| `NOSTR_RELAYS` | Nostr の投稿先のリレーの URL。`wss://` の URL をカンマ区切りで並べる。`NOSTR_SECRET_KEY` を設定したときは必須 |
 | `GCP_PROJECT_ID` | Firestore に接続する Google Cloud プロジェクトの ID（`main.go` で読み込み） |
 | `FIRESTORE_CREDENTIALS_PATH` | Firestore に接続するサービスアカウント鍵ファイルのパス（`main.go` で読み込み）。ローカル実行用で、Cloud Run では設定しない（未設定のときは実行環境のサービスアカウントで接続する） |
 | `PORT` | 待ち受けポート（Dockerfile で 8080 を指定） |
@@ -73,7 +76,7 @@ gcloud run deploy youtube-live-notifier \
   --source . \
   --region asia-northeast1 \
   --no-allow-unauthenticated \
-  --set-secrets="GCP_PROJECT_ID=GCP_PROJECT_ID:latest,YOUTUBE_CHANNEL_ID=YOUTUBE_CHANNEL_ID:latest,DISCORD_ROLE_ID=DISCORD_ROLE_ID:latest,YOUTUBE_API_KEY=YOUTUBE_API_KEY:latest,DISCORD_WEBHOOK_URL=DISCORD_WEBHOOK_URL:latest"
+  --set-secrets="GCP_PROJECT_ID=GCP_PROJECT_ID:latest,YOUTUBE_CHANNEL_ID=YOUTUBE_CHANNEL_ID:latest,DISCORD_ROLE_ID=DISCORD_ROLE_ID:latest,YOUTUBE_API_KEY=YOUTUBE_API_KEY:latest,DISCORD_WEBHOOK_URL=DISCORD_WEBHOOK_URL:latest,NOSTR_SECRET_KEY=NOSTR_SECRET_KEY:latest,NOSTR_RELAYS=NOSTR_RELAYS:latest"
 ```
 
 環境変数に変更が無いときには`--set-secrets=`の行は省略してよい。
