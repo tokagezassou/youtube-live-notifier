@@ -15,12 +15,12 @@ config, discord, nostr, repository, model ──▶ （リポジトリ内のほ�
 | package | 責務 | 主な外部依存 |
 |---|---|---|
 | `main.go` | 設定の読み込み、各クライアントの生成と組み立て、HTTP のルーティング、サーバーの起動 | godotenv |
-| `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か、Nostr のリレーの URL が `wss://...` か） | 標準ライブラリのみ |
+| `config` | 環境変数の読み込みと検証（必須チェック、Webhook URL が `https://discord.com/...` か、Nostr のリレーの URL が `wss://...` か、Nostr のハッシュタグに空白や `#` が入っていないか） | 標準ライブラリのみ |
 | `handler` | HTTP リクエストを受けて usecase を呼び、結果を HTTP レスポンスにする | net/http |
 | `usecase` | 通知の判定（新着の判定、配信開始の判定、監視をやめる判定、配信予定時刻を更新する判定、リマインドする判定）、通知文の組み立て、Discord と Nostr への送り分け | なし |
 | `youtube` | YouTube RSS と YouTube Data API（videos.list / search.list）の呼び出し | net/http（RSS）、google.golang.org/api/youtube/v3（Data API） |
 | `discord` | Discord Webhook への送信（ロールのメンションを付ける） | net/http |
-| `nostr` | Nostr のリレーへの投稿（署名、複数のリレーへの送信、リレーに求められたときの認証） | github.com/nbd-wtf/go-nostr |
+| `nostr` | Nostr のリレーへの投稿（ハッシュタグを付ける、署名、複数のリレーへの送信、リレーに求められたときの認証） | github.com/nbd-wtf/go-nostr |
 | `repository` | Firestore への保存・取得・更新 | cloud.google.com/go/firestore、google.golang.org/grpc（Firestore のエラーの種類の判定） |
 | `model` | package 間で受け渡すデータ型（`LiveInfo`）と配信状態の定数 | なし |
 
@@ -136,7 +136,7 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 
 - 通知は Discord と Nostr に送る。Nostr への投稿は任意で、`NOSTR_SECRET_KEY` が空なら送らない（下の「Nostr」を参照）。
 - 送るのは [usecase/usecase.go](../usecase/usecase.go) の `notify`。送り先ごとに独立して送り、一方に送れなくても、もう一方には送る。どちらも、上の「通知の重複を防ぐ仕組み」で Firestore への書き込みに成功してから送る。
-- 通知文は Discord と Nostr で同じものを送る。文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。
+- 通知文は Discord と Nostr で同じものを送る。文面は [usecase/usecase.go](../usecase/usecase.go) に書いている。送り先だけのもの（Discord のメンション、Nostr のハッシュタグ）は、`discord`・`nostr` で付け足す。
 - 枠立て通知とリマインド通知の配信予定時刻は日本時間で書く。時刻はちょうどの時なら「H時」、それ以外は「H:MM」。
   - 枠立て通知では時刻の前に日付を付ける。当日なら「今日の」、それ以外は「M/D(曜)の」。
   - リマインド通知は当日の配信だけに送るので、日付を付けない。
@@ -150,6 +150,11 @@ search.list（`eventType=upcoming`、最大 10 件）で配信予定の枠を検
 ### Nostr
 
 - 通知文を本文とする投稿（kind 1）を作って署名し、`NOSTR_RELAYS` のリレーすべてに同時に送る。送り先は公開リレーと、身内向けのリレー。
+- 投稿には `NOSTR_HASHTAGS` のハッシュタグを付ける（空なら付けない）。ハッシュタグは Nostr だけのものなので、`usecase` の通知文には入れず、[nostr/nostr.go](../nostr/nostr.go) の `Post` で付ける。通知の種類（枠立て・配信開始・リマインド）によらず、同じハッシュタグを付ける。
+  - 本文の最後に改行して、`#タグ1 #タグ2` の形で並べる。表記は `NOSTR_HASHTAGS` に書いたまま。
+  - ハッシュタグで検索したときに投稿が見つかるよう、同じタグを `t` タグ（`["t", "タグ"]`）としても付ける。NIP-24 に合わせて英字は小文字にし、小文字にして同じになるものは 1 つにまとめる。
+  - 本文で 1 つのハッシュタグとして読まれるよう、空白と `#`（先頭の 1 つを除く）を含むハッシュタグは、`config` で起動時にエラーにする。Nostr に投稿しない設定（`NOSTR_SECRET_KEY` が空）でも確かめる。
+  - 配信者のメンション（`p` タグ）は付けない。付けると、投稿のたびに配信者に通知が届くため。
 - 投稿は任意にしている。`NOSTR_SECRET_KEY` が空なら、`main.go` は Nostr のクライアントを作らず（`usecase` には `nil` を渡す）、起動時にその旨をログに出す。Nostr の投稿は誰でも読める公開の投稿で、削除リクエスト（NIP-09）を送ってもすべてのリレーが消すとは限らないため、手元での動作確認のたびに公開の投稿が出ないようにしている。
 - 投稿先のリレーは環境変数 `NOSTR_RELAYS` で固定で持ち、Nostr クライアントで設定したリレーの一覧（NIP-65）は読みに行かない。起動時の読み込み自体がリレーに依存して失敗しうるため。
 - 投稿に使うアカウントの名前・アイコン・自己紹介（kind 0 のプロフィール）は、コードからは投稿しない。Nostr クライアントなどで手動で設定している。アイコンには Discord と同じ [assets/bot_icon.jpg](../assets/bot_icon.jpg) の raw URL を使っている。

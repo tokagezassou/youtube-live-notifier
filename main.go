@@ -40,12 +40,12 @@ func main() {
 	if cfg.NostrSecretKey == "" {
 		log.Println("NOSTR_SECRET_KEY が設定されていないため、Nostr には投稿しません。")
 	} else {
-		nostrClient, err = nostr.NewClient(cfg.NostrSecretKey, cfg.NostrRelays)
+		nostrClient, err = nostr.NewClient(cfg.NostrSecretKey, cfg.NostrRelays, cfg.NostrHashtags)
 		if err != nil {
 			log.Fatalf("Nostrクライアント初期化エラー: %v", err)
 		}
-		log.Printf("Nostr に投稿します。アカウント: %s / リレー: %s",
-			nostrClient.NPub(), strings.Join(cfg.NostrRelays, ", "))
+		log.Printf("Nostr に投稿します。アカウント: %s / リレー: %s / ハッシュタグ: %s",
+			nostrClient.NPub(), strings.Join(cfg.NostrRelays, ", "), hashtagsText(cfg.NostrHashtags))
 	}
 	// memoryDB := repository.NewMemoryDB()
 	credPath := os.Getenv("FIRESTORE_CREDENTIALS_PATH")
@@ -80,4 +80,16 @@ func main() {
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatalf("サーバー起動エラー: %v", err)
 	}
+}
+
+// hashtagsText は、起動時のログに出すハッシュタグの一覧（「#タグ1 #タグ2」、なければ「なし」）を返す。
+func hashtagsText(hashtags []string) string {
+	if len(hashtags) == 0 {
+		return "なし"
+	}
+	words := make([]string, len(hashtags))
+	for i, h := range hashtags {
+		words[i] = "#" + h
+	}
+	return strings.Join(words, " ")
 }

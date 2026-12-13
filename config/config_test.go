@@ -16,6 +16,7 @@ func setRequiredEnv(t *testing.T) {
 	t.Setenv("DISCORD_ROLE_ID", "123")
 	t.Setenv("NOSTR_SECRET_KEY", "")
 	t.Setenv("NOSTR_RELAYS", "")
+	t.Setenv("NOSTR_HASHTAGS", "")
 }
 
 func TestLoadRequired(t *testing.T) {
@@ -132,6 +133,72 @@ func TestLoadNostr(t *testing.T) {
 			}
 			if !slices.Equal(cfg.NostrRelays, tt.wantRelays) {
 				t.Errorf("NostrRelays = %q, want %q", cfg.NostrRelays, tt.wantRelays)
+			}
+		})
+	}
+}
+
+func TestLoadNostrHashtags(t *testing.T) {
+	tests := []struct {
+		name         string
+		hashtags     string
+		wantErr      bool
+		wantHashtags []string
+	}{
+		{
+			name: "空なら付けない",
+		},
+		{
+			name:         "1 つ",
+			hashtags:     "もあち",
+			wantHashtags: []string{"もあち"},
+		},
+		{
+			name:         "複数（先頭の # と、前後の空白と空の項目は除く。大文字はそのまま）",
+			hashtags:     " #MoaChan , もあち ,",
+			wantHashtags: []string{"MoaChan", "もあち"},
+		},
+		{
+			name:     "# だけ",
+			hashtags: "もあち,#",
+			wantErr:  true,
+		},
+		{
+			name:     "# が 2 つ続く",
+			hashtags: "##もあち",
+			wantErr:  true,
+		},
+		{
+			name:     "途中に #",
+			hashtags: "もあち#配信",
+			wantErr:  true,
+		},
+		{
+			name:     "途中に空白",
+			hashtags: "#もあち 配信",
+			wantErr:  true,
+		},
+		{
+			name:     "途中に全角の空白",
+			hashtags: "もあち　配信",
+			wantErr:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// 秘密鍵が空（Nostr に投稿しない）でも、ハッシュタグの書き間違いには起動時に気づけるようにする。
+			setRequiredEnv(t)
+			t.Setenv("NOSTR_HASHTAGS", tt.hashtags)
+
+			cfg, err := Load()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Load() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if !slices.Equal(cfg.NostrHashtags, tt.wantHashtags) {
+				t.Errorf("NostrHashtags = %q, want %q", cfg.NostrHashtags, tt.wantHashtags)
 			}
 		})
 	}

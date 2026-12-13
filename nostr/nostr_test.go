@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -159,7 +160,7 @@ func closedRelayURL() string {
 func TestNewClient(t *testing.T) {
 	key := newTestKey(t)
 
-	c, err := NewClient(key.nsec, []string{"wss://relay.example.com"})
+	c, err := NewClient(key.nsec, []string{"wss://relay.example.com"}, nil)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -194,7 +195,7 @@ func TestNewClientRejectsInvalidKey(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := NewClient(tt.input, []string{"wss://relay.example.com"})
+			_, err := NewClient(tt.input, []string{"wss://relay.example.com"}, nil)
 			if err == nil {
 				t.Fatal("NewClient() がエラーを返さない")
 			}
@@ -210,7 +211,7 @@ func TestNewClientRejectsInvalidKey(t *testing.T) {
 
 func TestNewClientRequiresRelays(t *testing.T) {
 	key := newTestKey(t)
-	if _, err := NewClient(key.nsec, nil); err == nil {
+	if _, err := NewClient(key.nsec, nil, nil); err == nil {
 		t.Error("リレーがないのに NewClient() がエラーを返さない")
 	}
 }
@@ -222,7 +223,7 @@ func TestPost(t *testing.T) {
 	open := startFakeRelay(t, &fakeRelay{})
 	authRelay := startFakeRelay(t, &fakeRelay{requireAuth: true})
 
-	c, err := NewClient(key.nsec, []string{open.url(), authRelay.url()})
+	c, err := NewClient(key.nsec, []string{open.url(), authRelay.url()}, nil)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -245,6 +246,9 @@ func TestPost(t *testing.T) {
 		if ev.Content != message {
 			t.Errorf("%s: Content = %q, want %q", name, ev.Content, message)
 		}
+		if len(ev.Tags) != 0 {
+			t.Errorf("%s: ハッシュタグがないのにタグが付いている: %v", name, ev.Tags)
+		}
 		if ev.PubKey != key.pub {
 			t.Errorf("%s: PubKey = %q, want %q", name, ev.PubKey, key.pub)
 		}
@@ -258,12 +262,91 @@ func TestPost(t *testing.T) {
 	}
 }
 
+// TestPostHashtags は、ハッシュタグが本文の最後と t タグに付いた投稿が、署名の合う形でリレーに届くことを確かめる。
+func TestPostHashtags(t *testing.T) {
+	key := newTestKey(t)
+	relay := startFakeRelay(t, &fakeRelay{})
+
+	c, err := NewClient(key.nsec, []string{relay.url()}, []string{"MoaChan", "もあち"})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	message := "配信開始しました！\nhttps://www.youtube.com/watch?v=abc"
+	if err := c.Post(message); err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+
+	events := relay.events()
+	if len(events) != 1 {
+		t.Fatalf("届いた投稿の数 = %d, want 1", len(events))
+	}
+	ev := events[0]
+	wantContent := message + "\n#MoaChan #もあち"
+	if ev.Content != wantContent {
+		t.Errorf("Content = %q, want %q", ev.Content, wantContent)
+	}
+	wantTags := gonostr.Tags{{"t", "moachan"}, {"t", "もあち"}}
+	if !tagsEqual(ev.Tags, wantTags) {
+		t.Errorf("Tags = %v, want %v", ev.Tags, wantTags)
+	}
+}
+
+// TestContentAndHashtagTags は、本文へのハッシュタグの付け方と、t タグの作り方を確かめる。
+func TestContentAndHashtagTags(t *testing.T) {
+	const message = "配信開始しました！\nhttps://www.youtube.com/watch?v=abc"
+	tests := []struct {
+		name        string
+		hashtags    []string
+		wantContent string
+		wantTags    gonostr.Tags
+	}{
+		{
+			name:        "ハッシュタグなし",
+			wantContent: message,
+			wantTags:    gonostr.Tags{},
+		},
+		{
+			name:        "1 つ",
+			hashtags:    []string{"もあち"},
+			wantContent: message + "\n#もあち",
+			wantTags:    gonostr.Tags{{"t", "もあち"}},
+		},
+		{
+			name:        "複数（t タグは英字を小文字にする）",
+			hashtags:    []string{"もあち", "MoaChan"},
+			wantContent: message + "\n#もあち #MoaChan",
+			wantTags:    gonostr.Tags{{"t", "もあち"}, {"t", "moachan"}},
+		},
+		{
+			name:        "小文字にして同じになる t タグは 1 つにまとめる",
+			hashtags:    []string{"Moa", "moa"},
+			wantContent: message + "\n#Moa #moa",
+			wantTags:    gonostr.Tags{{"t", "moa"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Client{hashtags: tt.hashtags}
+			if got := c.content(message); got != tt.wantContent {
+				t.Errorf("content() = %q, want %q", got, tt.wantContent)
+			}
+			if got := c.hashtagTags(); !tagsEqual(got, tt.wantTags) {
+				t.Errorf("hashtagTags() = %v, want %v", got, tt.wantTags)
+			}
+		})
+	}
+}
+
+func tagsEqual(a, b gonostr.Tags) bool {
+	return slices.EqualFunc(a, b, func(x, y gonostr.Tag) bool { return slices.Equal(x, y) })
+}
+
 // TestPostPartialFailure は、一部のリレーに送れなくても、ほかのリレーに届けばエラーにしないことを確かめる。
 func TestPostPartialFailure(t *testing.T) {
 	key := newTestKey(t)
 	open := startFakeRelay(t, &fakeRelay{})
 
-	c, err := NewClient(key.nsec, []string{closedRelayURL(), open.url()})
+	c, err := NewClient(key.nsec, []string{closedRelayURL(), open.url()}, nil)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -280,7 +363,7 @@ func TestPostRejected(t *testing.T) {
 	key := newTestKey(t)
 	rejecting := startFakeRelay(t, &fakeRelay{rejectReason: "restricted: not on the whitelist"})
 
-	c, err := NewClient(key.nsec, []string{rejecting.url()})
+	c, err := NewClient(key.nsec, []string{rejecting.url()}, nil)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -297,7 +380,7 @@ func TestPostRejected(t *testing.T) {
 func TestPostAllFailed(t *testing.T) {
 	key := newTestKey(t)
 
-	c, err := NewClient(key.nsec, []string{closedRelayURL(), closedRelayURL()})
+	c, err := NewClient(key.nsec, []string{closedRelayURL(), closedRelayURL()}, nil)
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}

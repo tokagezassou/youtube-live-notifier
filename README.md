@@ -62,6 +62,7 @@ YouTube Data API の利用枠（1日 10,000 ユニット）に収めるため、
 | `DISCORD_ROLE_ID` | 通知でメンションする Discord ロールの ID |
 | `NOSTR_SECRET_KEY` | Nostr に投稿するアカウントの秘密鍵（nsec 形式）。任意で、空なら Nostr には投稿しない（手元での動作確認のときは空にしておく） |
 | `NOSTR_RELAYS` | Nostr の投稿先のリレーの URL。`wss://` の URL をカンマ区切りで並べる。`NOSTR_SECRET_KEY` を設定したときは必須 |
+| `NOSTR_HASHTAGS` | Nostr の投稿に付けるハッシュタグ。カンマ区切りで並べる（例：`タグ1,タグ2`。先頭の `#` は付けても付けなくてもよい）。任意で、空なら付けない。`.env` では、スペースのあとの `#` からがコメントとして読まれて消える（`タグ1, #タグ2` は `タグ1,` になる）ので、`,` のあとにスペースを入れないか、`#` を付けずに書く |
 | `GCP_PROJECT_ID` | Firestore に接続する Google Cloud プロジェクトの ID（`main.go` で読み込み） |
 | `FIRESTORE_CREDENTIALS_PATH` | Firestore に接続するサービスアカウント鍵ファイルのパス（`main.go` で読み込み）。ローカル実行用で、Cloud Run では設定しない（未設定のときは実行環境のサービスアカウントで接続する） |
 | `PORT` | 待ち受けポート（Dockerfile で 8080 を指定） |
@@ -76,7 +77,7 @@ gcloud run deploy youtube-live-notifier \
   --source . \
   --region asia-northeast1 \
   --no-allow-unauthenticated \
-  --set-secrets="GCP_PROJECT_ID=GCP_PROJECT_ID:latest,YOUTUBE_CHANNEL_ID=YOUTUBE_CHANNEL_ID:latest,DISCORD_ROLE_ID=DISCORD_ROLE_ID:latest,YOUTUBE_API_KEY=YOUTUBE_API_KEY:latest,DISCORD_WEBHOOK_URL=DISCORD_WEBHOOK_URL:latest,NOSTR_SECRET_KEY=NOSTR_SECRET_KEY:latest,NOSTR_RELAYS=NOSTR_RELAYS:latest"
+  --set-secrets="GCP_PROJECT_ID=GCP_PROJECT_ID:latest,YOUTUBE_CHANNEL_ID=YOUTUBE_CHANNEL_ID:latest,DISCORD_ROLE_ID=DISCORD_ROLE_ID:latest,YOUTUBE_API_KEY=YOUTUBE_API_KEY:latest,DISCORD_WEBHOOK_URL=DISCORD_WEBHOOK_URL:latest,NOSTR_SECRET_KEY=NOSTR_SECRET_KEY:latest,NOSTR_RELAYS=NOSTR_RELAYS:latest,NOSTR_HASHTAGS=NOSTR_HASHTAGS:latest"
 ```
 
 環境変数に変更が無いときには`--set-secrets=`の行は省略してよい。

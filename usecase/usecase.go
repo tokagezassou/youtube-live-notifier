@@ -220,7 +220,8 @@ func scheduledTimeText(t, now time.Time) string {
 	return dateStr + "の" + clockText(t)
 }
 
-// 通知文は Discord と Nostr で同じものを送る。Discord のロールのメンションは discord パッケージで付けるので、ここでは入れない。
+// 通知文は Discord と Nostr で同じものを送る。Discord のロールのメンションは discord パッケージで、
+// Nostr のハッシュタグは nostr パッケージで付けるので、ここでは入れない。
 
 // newStreamMessage は、枠立て通知の文面を組み立てる。
 func newStreamMessage(l model.LiveInfo, now time.Time) string {

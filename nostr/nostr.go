@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,13 +27,17 @@ type Client struct {
 	secretKey string
 	npub      string
 	relays    []string
+	// hashtags は、投稿に付けるハッシュタグ（先頭の # は除いたもの）。空なら付けない。
+	hashtags []string
 }
 
 // NewClient は、nsec 形式の秘密鍵 nsec で署名し、relays に投稿するクライアントを作る。
+// 投稿にはハッシュタグ hashtags を付ける（Post を参照）。hashtags は先頭の # を除いたもので、
+// 空白や # を含まないこと（config で確かめている）。
 //
 // 秘密鍵の形式が不正なときのエラーには、ライブラリのエラーを含めない。
 // 文字列の変換（bech32）のエラーに、渡した値の一部が入ることがあるため。
-func NewClient(nsec string, relays []string) (*Client, error) {
+func NewClient(nsec string, relays []string, hashtags []string) (*Client, error) {
 	prefix, value, err := nip19.Decode(strings.TrimSpace(nsec))
 	if err != nil {
 		return nil, errors.New("秘密鍵が nsec の形式ではありません")
@@ -63,6 +68,7 @@ func NewClient(nsec string, relays []string) (*Client, error) {
 		secretKey: secretKey,
 		npub:      npub,
 		relays:    append([]string(nil), relays...),
+		hashtags:  append([]string(nil), hashtags...),
 	}, nil
 }
 
@@ -72,14 +78,15 @@ func (c *Client) NPub() string {
 }
 
 // Post は、message を本文とする投稿（kind 1）を作り、すべてのリレーに同時に送る。
+// ハッシュタグがあれば、本文の最後と t タグに付ける（content・hashtagTags を参照）。
 // 一部のリレーに送れなかったときはログに残すだけにし、すべてのリレーに送れなかったときだけエラーを返す。
 // 送れなかったリレーにも送り直さない。
 func (c *Client) Post(message string) error {
 	ev := gonostr.Event{
 		CreatedAt: gonostr.Now(),
 		Kind:      gonostr.KindTextNote,
-		Tags:      gonostr.Tags{},
-		Content:   message,
+		Tags:      c.hashtagTags(),
+		Content:   c.content(message),
 	}
 	// Sign のエラーには秘密鍵が入ることがあるので、中身は捨てる。
 	if err := ev.Sign(c.secretKey); err != nil {
@@ -109,6 +116,33 @@ func (c *Client) Post(message string) error {
 		return fmt.Errorf("すべてのリレー（%d件）への送信に失敗しました (event_id=%s)", len(c.relays), ev.ID)
 	}
 	return nil
+}
+
+// content は、投稿の本文を返す。ハッシュタグがあれば、message の最後に改行して「#タグ1 #タグ2」の形で並べる。
+// ハッシュタグは Nostr だけのものなので、通知文（message）には入れず、ここで付ける。
+func (c *Client) content(message string) string {
+	if len(c.hashtags) == 0 {
+		return message
+	}
+	words := make([]string, len(c.hashtags))
+	for i, h := range c.hashtags {
+		words[i] = "#" + h
+	}
+	return message + "\n" + strings.Join(words, " ")
+}
+
+// hashtagTags は、ハッシュタグを t タグ（["t", "タグ"]）にして返す。
+// NIP-24 に合わせて英字は小文字にする（本文のハッシュタグは表記のまま）。小文字にして同じになるものは 1 つにまとめる。
+func (c *Client) hashtagTags() gonostr.Tags {
+	tags := gonostr.Tags{}
+	for _, h := range c.hashtags {
+		tag := gonostr.Tag{"t", strings.ToLower(h)}
+		if slices.ContainsFunc(tags, func(t gonostr.Tag) bool { return slices.Equal(t, tag) }) {
+			continue
+		}
+		tags = append(tags, tag)
+	}
+	return tags
 }
 
 // publishTo は、1 つのリレー url に ev を送り、リレーが受け入れたか（OK）を待つ。

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"unicode"
 )
 
 type Config struct {
@@ -18,6 +19,8 @@ type Config struct {
 	NostrSecretKey string
 	// NostrRelays は、Nostr の投稿先のリレーの URL（wss://）。
 	NostrRelays []string
+	// NostrHashtags は、Nostr の投稿に付けるハッシュタグ（先頭の # は除いたもの）。空なら付けない。
+	NostrHashtags []string
 }
 
 func getEnv(key string) (string, error) {
@@ -69,6 +72,10 @@ func Load() (*Config, error) {
 	if nostrSecretKey != "" && len(nostrRelays) == 0 {
 		return nil, errors.New("NOSTR_SECRET_KEY を設定したときは、NOSTR_RELAYS に投稿先のリレーを設定する必要があります")
 	}
+	nostrHashtags, err := parseHashtags(os.Getenv("NOSTR_HASHTAGS"))
+	if err != nil {
+		return nil, err
+	}
 
 	return &Config{
 		YouTubeChannelID:  channelID,
@@ -77,6 +84,7 @@ func Load() (*Config, error) {
 		DiscordRoleID:     roleID,
 		NostrSecretKey:    nostrSecretKey,
 		NostrRelays:       nostrRelays,
+		NostrHashtags:     nostrHashtags,
 	}, nil
 }
 
@@ -99,4 +107,27 @@ func parseRelays(raw string) ([]string, error) {
 		relays = append(relays, r)
 	}
 	return relays, nil
+}
+
+// parseHashtags は、カンマ区切りのハッシュタグ（NOSTR_HASHTAGS）を分ける。前後の空白と、空の項目は除く。
+// 先頭の # は付けても付けなくてもよく、返す値からは除く。
+// 投稿の本文で 1 つのハッシュタグとして読まれるよう、空白と # を含むもの（先頭の # を除いた後）は受け付けない。
+// ハッシュタグは秘密情報ではないので、エラーに入れてよい。
+func parseHashtags(raw string) ([]string, error) {
+	var hashtags []string
+	for _, h := range strings.Split(raw, ",") {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		tag := strings.TrimPrefix(h, "#")
+		if tag == "" {
+			return nil, fmt.Errorf("NOSTR_HASHTAGS に # のあとが空の項目があります (%q)", h)
+		}
+		if strings.ContainsFunc(tag, func(r rune) bool { return r == '#' || unicode.IsSpace(r) }) {
+			return nil, fmt.Errorf("NOSTR_HASHTAGS のハッシュタグには、空白と #（先頭の 1 つを除く）を入れられません (%q)", h)
+		}
+		hashtags = append(hashtags, tag)
+	}
+	return hashtags, nil
 }
