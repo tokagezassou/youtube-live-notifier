@@ -54,7 +54,7 @@ func (db *FirestoreDB) Close() error {
 // Create は、枠のドキュメントがまだないときだけ作成する。作成できたら true を返す。
 // すでにある（ほかの処理が先に作成していた）ときは、何もせず false を返す。
 // 上書きしないので、同じ新着を同時に見つけても枠立て通知が 2 回送られず、
-// 監視を終えた枠の ShouldNotify を true に戻すこともない。
+// 監視を終えた枠の ShouldNotify を true に戻すこともない（監視の再開は Resume で行う）。
 // 理由は docs/design.md の「通知の重複を防ぐ仕組み」を参照。
 func (db *FirestoreDB) Create(doc StreamDocument) (bool, error) {
 	ctx := context.Background()
@@ -104,6 +104,45 @@ func (db *FirestoreDB) StopNotify(id string) (bool, error) {
 		return false, fmt.Errorf("Firestore監視終了 (ID: %s): %w", id, err)
 	}
 	return stopped, nil
+}
+
+// Resume は、監視を終えた枠のドキュメントを doc で置き換えて、監視を再開する。
+// ShouldNotify が false で、保存している配信予定時刻が doc と違うときだけ置き換え、置き換えたら true を返す。
+// どちらかに当てはまらない（ほかの処理が先に再開していた）ときは、何もせず false を返す。
+// 予定時刻も比べるのは、ほかの処理が先に再開し、その後すでに監視を終えていた場合に、もう一度再開しないため。
+// 確認と書き込みをトランザクションで 1 回の操作にして、同じ枠に枠立て通知が 2 回送られないようにする。
+// 理由は docs/design.md の「通知の重複を防ぐ仕組み」を参照。
+func (db *FirestoreDB) Resume(doc StreamDocument) (bool, error) {
+	ctx := context.Background()
+	ref := db.client.Collection("streams").Doc(doc.ID)
+
+	var resumed bool
+	err := db.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		// 競合したときは関数ごとやり直されるので、毎回初期化する。
+		resumed = false
+
+		snap, err := tx.Get(ref)
+		if err != nil {
+			return err
+		}
+		var s StreamDocument
+		if err := snap.DataTo(&s); err != nil {
+			return err
+		}
+		if s.ShouldNotify || s.ScheduledStartTime.Equal(doc.ScheduledStartTime) {
+			return nil
+		}
+
+		if err := tx.Set(ref, doc); err != nil {
+			return err
+		}
+		resumed = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("Firestore監視再開 (ID: %s): %w", doc.ID, err)
+	}
+	return resumed, nil
 }
 
 // MarkReminded は、枠の Reminded を true にして、リマインド通知を送ったことを記録する。
@@ -156,8 +195,10 @@ func (db *FirestoreDB) UpdateScheduledStartTime(id string, t time.Time) error {
 	return nil
 }
 
-func (db *FirestoreDB) GetExistingIDs(ids []string) (map[string]bool, error) {
-	result := make(map[string]bool)
+// GetStreams は、ids の枠のドキュメントを取得する。
+// 結果は動画 ID をキーにした map で、ドキュメントがない枠と、読み込めなかった枠は含まれない。
+func (db *FirestoreDB) GetStreams(ids []string) (map[string]StreamDocument, error) {
+	result := make(map[string]StreamDocument, len(ids))
 	if len(ids) == 0 {
 		return result, nil
 	}
@@ -173,9 +214,15 @@ func (db *FirestoreDB) GetExistingIDs(ids []string) (map[string]bool, error) {
 		return nil, fmt.Errorf("Firestore GetAll: %w", err)
 	}
 	for _, d := range docs {
-		if d.Exists() {
-			result[d.Ref.ID] = true
+		if !d.Exists() {
+			continue
 		}
+		var s StreamDocument
+		if err := d.DataTo(&s); err != nil {
+			log.Printf("データ変換エラー (ID: %s): %v", d.Ref.ID, err)
+			continue
+		}
+		result[d.Ref.ID] = s
 	}
 	return result, nil
 }

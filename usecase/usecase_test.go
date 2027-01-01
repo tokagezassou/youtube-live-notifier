@@ -109,6 +109,102 @@ func TestScheduleChanged(t *testing.T) {
 	}
 }
 
+func TestNewStreamCandidate(t *testing.T) {
+	tests := []struct {
+		name   string
+		stored repository.StreamDocument
+		exists bool
+		want   bool
+	}{
+		{"まだ保存していない枠は問い合わせる", repository.StreamDocument{}, false, true},
+		{"監視中の枠は問い合わせない", repository.StreamDocument{ShouldNotify: true}, true, false},
+		{"監視を終えた枠は問い合わせる", repository.StreamDocument{ShouldNotify: false}, true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := newStreamCandidate(tt.stored, tt.exists); got != tt.want {
+				t.Errorf("newStreamCandidate() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestShouldResume(t *testing.T) {
+	// 12/10 21:00（日本時間）の予定で監視を終えた枠を、9日後に確かめる。
+	now := testScheduled.Add(9 * 24 * time.Hour)
+	next := now.Add(3 * time.Hour)
+	stopped := repository.StreamDocument{ID: "a", ScheduledStartTime: testScheduled}
+
+	tests := []struct {
+		name    string
+		stored  repository.StreamDocument
+		fetched model.LiveInfo
+		want    bool
+	}{
+		{
+			"予定時刻が未来に変わった枠は再開する",
+			stopped,
+			model.LiveInfo{Status: model.StatusUpcoming, ScheduledStartTime: next},
+			true,
+		},
+		{
+			"予定時刻なしで保存した枠も、未来の予定が付いたら再開する",
+			repository.StreamDocument{ID: "a"},
+			model.LiveInfo{Status: model.StatusUpcoming, ScheduledStartTime: next},
+			true,
+		},
+		{
+			"監視中の枠は再開しない",
+			repository.StreamDocument{ID: "a", ScheduledStartTime: testScheduled, ShouldNotify: true},
+			model.LiveInfo{Status: model.StatusUpcoming, ScheduledStartTime: next},
+			false,
+		},
+		{
+			"予定時刻が変わっていない枠（始まらないまま残っている枠）は再開しない",
+			stopped,
+			model.LiveInfo{Status: model.StatusUpcoming, ScheduledStartTime: testScheduled},
+			false,
+		},
+		{
+			"予定時刻が未来でも、保存している値と同じなら再開しない（予定より早く始まり、開始通知を送った枠）",
+			repository.StreamDocument{ID: "a", ScheduledStartTime: next},
+			model.LiveInfo{Status: model.StatusUpcoming, ScheduledStartTime: next},
+			false,
+		},
+		{
+			"予定時刻が変わっていても、過去なら再開しない",
+			stopped,
+			model.LiveInfo{Status: model.StatusUpcoming, ScheduledStartTime: now.Add(-time.Minute)},
+			false,
+		},
+		{
+			"予定時刻がなければ再開しない",
+			stopped,
+			model.LiveInfo{Status: model.StatusUpcoming},
+			false,
+		},
+		{
+			"配信中の枠は再開しない（開始通知を送った後の配信）",
+			stopped,
+			model.LiveInfo{Status: model.StatusLive, ScheduledStartTime: next},
+			false,
+		},
+		{
+			"終わった配信は再開しない",
+			stopped,
+			model.LiveInfo{Status: model.StatusNone, ScheduledStartTime: next},
+			false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := shouldResume(now, tt.stored, tt.fetched); got != tt.want {
+				t.Errorf("shouldResume() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 // testNow はリマインドと通知文のテスト用の現在時刻（2026/12/9(水) 12:00 日本時間）。
 var testNow = time.Date(2026, 12, 9, 12, 0, 0, 0, jst)
 

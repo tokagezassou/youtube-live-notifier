@@ -99,22 +99,43 @@ func (u *NotifierUsecase) checkNewStreams() (string, error) {
 	return u.processNewStreams(lives)
 }
 
+// newStreamCandidate は、新着チェックで videos.list に問い合わせる枠かを返す。
+// stored は Firestore に保存しているドキュメントで、exists はそれがあるか。
+// まだ保存していない枠と、監視を終えた枠（別の日の配信に使い回されることがある）を問い合わせる。
+// 監視中の枠は、開始チェックと定期確認に任せる。
+func newStreamCandidate(stored repository.StreamDocument, exists bool) bool {
+	return !exists || !stored.ShouldNotify
+}
+
+// shouldResume は、監視を終えた枠 stored が別の日時の配信に使い回されていて、監視を再開すべきかを返す。
+// fetched は videos.list で取り直した状態。upcoming で、配信予定時刻が now より後で、保存している値と違えば再開する。
+// 監視を終えた枠は、ふつうは配信が始まった枠か、予定時刻を大きく過ぎた枠なので、どちらもこの条件には当てはまらない。
+func shouldResume(now time.Time, stored repository.StreamDocument, fetched model.LiveInfo) bool {
+	return !stored.ShouldNotify &&
+		fetched.Status == model.StatusUpcoming &&
+		fetched.ScheduledStartTime.After(now) &&
+		scheduleChanged(stored.ScheduledStartTime, fetched.ScheduledStartTime)
+}
+
+// processNewStreams は、lives のうちまだ保存していない枠を保存し、監視を終えた後で使い回された枠の監視を再開する。
+// どちらも、配信予定の枠なら枠立て通知を送る。
 func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, error) {
 	ids := make([]string, 0, len(lives))
 	for _, l := range lives {
 		ids = append(ids, l.ID)
 	}
 
-	existing, err := u.db.GetExistingIDs(ids)
+	stored, err := u.db.GetStreams(ids)
 	if err != nil {
-		return "", fmt.Errorf("既存ID取得エラー: %w", err)
+		return "", fmt.Errorf("保存済みの枠の取得エラー: %w", err)
 	}
 
 	var newCandidateIDs []string
 	candidateMap := make(map[string]model.LiveInfo)
 
 	for _, l := range lives {
-		if existing[l.ID] {
+		doc, exists := stored[l.ID]
+		if !newStreamCandidate(doc, exists) {
 			continue
 		}
 		newCandidateIDs = append(newCandidateIDs, l.ID)
@@ -130,12 +151,17 @@ func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, err
 		return "", err
 	}
 
+	now := time.Now()
 	for _, id := range newCandidateIDs {
 		info := candidateMap[id]
+		old, exists := stored[id]
 
 		apiInfo, ok := apiDetails[id]
 		if !ok {
-			log.Printf("詳細が取得できなかったため新着処理をスキップ (ID: %s)", id)
+			// 監視を終えた枠は毎回問い合わせるので、ログが増えすぎないよう、新着のときだけ出す。
+			if !exists {
+				log.Printf("詳細が取得できなかったため新着処理をスキップ (ID: %s)", id)
+			}
 			continue
 		}
 
@@ -148,6 +174,9 @@ func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, err
 		if info.Status == model.StatusUpcoming && info.ScheduledStartTime.IsZero() {
 			continue
 		}
+		if exists && !shouldResume(now, old, info) {
+			continue
+		}
 
 		isStream := (info.Status == model.StatusUpcoming || info.Status == model.StatusLive)
 
@@ -157,23 +186,30 @@ func (u *NotifierUsecase) processNewStreams(lives []model.LiveInfo) (string, err
 			URL:                info.URL,
 			ScheduledStartTime: info.ScheduledStartTime,
 			ShouldNotify:       isStream,
-			CreatedAt:          time.Now(),
+			CreatedAt:          now,
 		}
 
-		created, err := u.db.Create(doc)
+		save := u.db.Create
+		if exists {
+			save = u.db.Resume
+		}
+		saved, err := save(doc)
 		if err != nil {
 			log.Printf("保存失敗のため通知スキップ (ID: %s): %v", info.ID, err)
 			continue
 		}
-		if !created {
+		if !saved {
 			log.Printf("ほかの処理が先に保存していたため通知スキップ (ID: %s)", info.ID)
 			continue
+		}
+		if exists {
+			log.Printf("使い回された枠の監視を再開 (ID: %s, 予定: %s → %s)", info.ID, old.ScheduledStartTime, info.ScheduledStartTime)
 		}
 
 		if info.Status == model.StatusUpcoming {
 			u.notify("枠立て通知",
 				fmt.Sprintf("ID: %s, 予定: %s", info.ID, info.ScheduledStartTime),
-				newStreamMessage(info, time.Now()))
+				newStreamMessage(info, now))
 		}
 	}
 

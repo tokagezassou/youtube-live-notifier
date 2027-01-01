@@ -139,6 +139,10 @@ func (c *Client) FetchStreamDetails(videoIDs []string) (map[string]model.LiveInf
 	return result, nil
 }
 
+// searchMaxResults は、search.list で 1 回に取得する件数。API で指定できる最大の値にしている。
+// 利用枠の消費は件数によらず、呼び出し 1 回ごとに決まる。
+const searchMaxResults = 50
+
 // SearchUpcomingLives は、search.list でチャンネルの配信予定の枠を検索する。
 func (c *Client) SearchUpcomingLives() ([]model.LiveInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
@@ -148,7 +152,7 @@ func (c *Client) SearchUpcomingLives() ([]model.LiveInfo, error) {
 		ChannelId(c.channelID).
 		EventType("upcoming").
 		Type("video").
-		MaxResults(10).
+		MaxResults(searchMaxResults).
 		Context(ctx).
 		Do()
 	if err != nil {

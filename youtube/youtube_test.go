@@ -139,7 +139,7 @@ func TestSearchUpcomingLives(t *testing.T) {
 			"channelId":  testChannelID,
 			"eventType":  "upcoming",
 			"type":       "video",
-			"maxResults": "10",
+			"maxResults": "50",
 			"part":       "snippet",
 		} {
 			if got := q.Get(name); got != want {
