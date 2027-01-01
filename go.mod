@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	cloud.google.com/go/firestore v1.30.0
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/joho/godotenv v1.5.1
 	github.com/nbd-wtf/go-nostr v0.52.3
 	google.golang.org/api v0.319.0
